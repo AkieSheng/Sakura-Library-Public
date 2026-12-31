@@ -4,7 +4,7 @@
 (function () {
   'use strict';
 
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
   const $ = (id) => document.getElementById(id);
   const state = {
     page: 1,

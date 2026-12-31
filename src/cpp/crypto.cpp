@@ -15,6 +15,7 @@
 
 namespace sakura::crypto {
 
+// 安全：随机数必须来自 OpenSSL CSPRNG（RAND_bytes），失败直接抛异常，禁止回退到弱随机源。
 static void fill_random(uint8_t* data, int len) {
     if (RAND_bytes(data, len) != 1) {
         throw std::runtime_error("RAND_bytes failed");
@@ -122,6 +123,7 @@ bool verify_password(const std::string& password,
                           static_cast<int>(actual.size()), actual.data()) != 1) {
         throw std::runtime_error("PKCS5_PBKDF2_HMAC failed while verifying password");
     }
+    // 安全：口令派生值必须使用常量时间比较防时序侧信道。
     return CRYPTO_memcmp(actual.data(), expected.data(), expected.size()) == 0;
 }
 

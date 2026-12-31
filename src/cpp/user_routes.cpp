@@ -53,17 +53,21 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
     if (req.method == "POST" && req.header("x-review-action") != "1" &&
         (req.path == "/api/user/review-permission" || req.path == "/api/user/review-rules" ||
          req.path == "/api/user/moderation" || req.path == "/api/user/image-tags" ||
+         req.path == "/api/user/direct-upload" ||
          req.path == "/api/user/profile" || req.path == "/api/user/password" ||
          req.path == "/api/user/email/bind" ||
          req.path == "/api/user/unlock" || req.path == "/api/user/delete-suggestion")) {
         err_json(resp, 403, "请从本站提交操作");
         return true;
     }
-    // 机房/广播 IP 尚未完成二次人机验证前，所有审核与直改写接口在服务端强制拦截
-    if (req.method == "POST" && !id.user_id.empty() && !id.human_verified &&
+    // 机房/广播 IP 尚未完成二次人机验证前，审核队列读取及所有审核与直改写接口在服务端强制拦截
+    const bool need_hv_write = req.method == "POST" &&
         (req.path == "/api/user/review-permission" || req.path == "/api/user/review-rules" ||
          req.path == "/api/user/moderation" || req.path == "/api/user/image-tags" ||
-         req.path == "/api/user/direct-upload")) {
+         req.path == "/api/user/direct-upload");
+    const bool need_hv_mod_read = req.method == "GET" &&
+        (req.path == "/api/user/moderation" || req.path.starts_with("/api/user/moderation/uploads/"));
+    if (!id.user_id.empty() && !id.human_verified && (need_hv_write || need_hv_mod_read)) {
         ok_json(resp, {
             {"error", "检测到当前网络为机房或广播 IP，请先完成人机验证"},
             {"needHumanVerify", true},
@@ -72,6 +76,13 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
     }
     if (review_routes(store_, req, resp, id.user_id, false)) return true;
 
+    return handle_user_auth(req, resp, id) ||
+           handle_user_social(req, resp, id) ||
+           handle_user_account(req, resp, id) ||
+           handle_user_submissions(req, resp, id);
+}
+
+bool Router::handle_user_auth(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/user/session" && req.method == "GET") {
         std::shared_lock lk(store_.mutex());
         if (id.user_id.empty()) {
@@ -84,8 +95,7 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
             });
             return true;
         }
-        const core::UserAccount* u = nullptr;
-        for (const auto& x : store_.users_) { if (x.id == id.user_id) { u = &x; break; } }
+        const core::UserAccount* u = store_.find_user_locked(id.user_id);
         if (!u) { ok_json(resp, {{"authenticated", false}, {"isAdmin", id.is_admin}}); return true; }
         std::string rhash = store_.review_rules_hash_locked();
         bool acked = !u->rules_ack_hash.empty() && u->rules_ack_hash == rhash;
@@ -549,6 +559,10 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         return true;
     }
 
+    return false;
+}
+
+bool Router::handle_user_social(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/user/like" && req.method == "POST") {
         if (!require_user(resp, id)) return true;
         auto body = parse_json_body(req);
@@ -560,19 +574,16 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         std::unique_lock lk(store_.mutex());
         auto image = store_.id_to_idx_.find(iid);
         if (image == store_.id_to_idx_.end() || !store_.images_[image->second].visible ||
-            !store_.image_allowed_by_rating_locked(store_.images_[image->second], unrestricted, allowed)) {
+            !core::image_allowed_by_rating(store_.images_[image->second], unrestricted, allowed)) {
             err_json(resp, 404, "图片不存在");
             return true;
         }
         bool liked = false;
-        for (auto& u : store_.users_) {
-            if (u.id == id.user_id) {
-                auto it = std::find(u.liked_ids.begin(), u.liked_ids.end(), iid);
-                if (it != u.liked_ids.end()) { u.liked_ids.erase(it); liked = false; }
-                else { u.liked_ids.push_back(iid); liked = true; }
-                store_.save_users_locked(true);
-                break;
-            }
+        if (auto* u = store_.find_user_locked(id.user_id)) {
+            auto it = std::find(u->liked_ids.begin(), u->liked_ids.end(), iid);
+            if (it != u->liked_ids.end()) { u->liked_ids.erase(it); liked = false; }
+            else { u->liked_ids.push_back(iid); liked = true; }
+            store_.save_users_locked(true);
         }
         ok_json(resp, {{"ok", true}, {"id", iid}, {"liked", liked}, {"likes", store_.image_likes_locked(iid)}});
         return true;
@@ -585,15 +596,14 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         std::unordered_set<std::string> allowed;
         resolve_rating(id, unrestricted, allowed);
         std::shared_lock lk(store_.mutex());
-        const core::UserAccount* uptr = nullptr;
-        for (const auto& u : store_.users_) { if (u.id == id.user_id) { uptr = &u; break; } }
+        const core::UserAccount* uptr = store_.find_user_locked(id.user_id);
         json counts = json::object();
         json mine = json::array();
         for (const auto& iid : ids) {
             auto idx = store_.id_to_idx_.find(iid);
             if (idx == store_.id_to_idx_.end()) continue;
             const auto& im = store_.images_[idx->second];
-            if ((!im.visible && !id.is_admin) || !store_.image_allowed_by_rating_locked(im, unrestricted, allowed)) {
+            if ((!im.visible && !id.is_admin) || !core::image_allowed_by_rating(im, unrestricted, allowed)) {
                 continue;
             }
             counts[iid] = store_.image_likes_locked(iid);
@@ -633,7 +643,7 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         });
         std::vector<std::pair<const core::ImageItem*, int>> ranked;
         for (const auto& im : store_.images_) {
-            if (!im.visible || !store_.image_allowed_by_rating_locked(im, unrestricted, allowed)) continue;
+            if (!im.visible || !core::image_allowed_by_rating(im, unrestricted, allowed)) continue;
             int lc = store_.image_likes_locked(im.id);
             if (lc >= 1) ranked.emplace_back(&im, lc);
         }
@@ -697,8 +707,7 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         std::unordered_set<std::string> allowed;
         resolve_rating(id, unrestricted, allowed);
         std::shared_lock lk(store_.mutex());
-        const core::UserAccount* uptr = nullptr;
-        for (const auto& u : store_.users_) { if (u.id == id.user_id) { uptr = &u; break; } }
+        const core::UserAccount* uptr = store_.find_user_locked(id.user_id);
         std::vector<json> all;
         std::unordered_set<std::string> contributors;
         for (auto it = store_.uploads_.rbegin(); it != store_.uploads_.rend(); ++it) {
@@ -749,15 +758,14 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         std::unordered_set<std::string> allowed;
         resolve_rating(id, unrestricted, allowed);
         std::shared_lock lk(store_.mutex());
-        const core::UserAccount* uptr = nullptr;
-        for (const auto& u : store_.users_) { if (u.id == id.user_id) { uptr = &u; break; } }
+        const core::UserAccount* uptr = store_.find_user_locked(id.user_id);
         std::vector<json> favs;
         if (uptr) {
             for (auto it = uptr->liked_ids.rbegin(); it != uptr->liked_ids.rend(); ++it) {
                 auto idx = store_.id_to_idx_.find(*it);
                 if (idx == store_.id_to_idx_.end()) continue;
                 const auto& im = store_.images_[idx->second];
-                if (!im.visible || !store_.image_allowed_by_rating_locked(im, unrestricted, allowed)) continue;
+                if (!im.visible || !core::image_allowed_by_rating(im, unrestricted, allowed)) continue;
                 favs.push_back(store_.image_to_card_locked(im, uptr));
             }
         }
@@ -778,21 +786,24 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         std::unordered_set<std::string> allowed;
         resolve_rating(id, unrestricted, allowed);
         std::shared_lock lk(store_.mutex());
-        const core::UserAccount* uptr = nullptr;
-        for (const auto& u : store_.users_) { if (u.id == id.user_id) { uptr = &u; break; } }
+        const core::UserAccount* uptr = store_.find_user_locked(id.user_id);
         json items = json::array();
         int hidden = 0;
         for (const auto& iid : ids) {
             auto idx = store_.id_to_idx_.find(iid);
             if (idx == store_.id_to_idx_.end()) { ++hidden; continue; }
             const auto& im = store_.images_[idx->second];
-            if (!im.visible || !store_.image_allowed_by_rating_locked(im, unrestricted, allowed)) { ++hidden; continue; }
+            if (!im.visible || !core::image_allowed_by_rating(im, unrestricted, allowed)) { ++hidden; continue; }
             items.push_back(store_.image_to_card_locked(im, uptr));
         }
         ok_json(resp, {{"items", items}, {"requested", ids.size()}, {"hiddenOrMissing", hidden}});
         return true;
     }
 
+    return false;
+}
+
+bool Router::handle_user_account(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/user/rating") {
         if (id.is_admin && id.user_id.empty() && req.method == "GET") {
             std::shared_lock lk(store_.mutex());
@@ -810,45 +821,41 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         if (!require_user(resp, id)) return true;
         if (req.method == "GET") {
             std::shared_lock lk(store_.mutex());
-            for (const auto& u : store_.users_) {
-                if (u.id == id.user_id) {
-                    ok_json(resp, {
-                        {"all", {"all_ages", "R18", "AI", "Coser"}},
-                        {"switchable", {"all_ages", "R18", "AI", "Coser"}},
-                        {"gated", {"R18", "Coser"}},
-                        {"selected", core::normalize_rating_selection(u.rating_tags, !u.has_rating_scope, u.rating_unlocked)},
-                        {"locked", !u.rating_unlocked},
-                        {"unlockedUtc", nullable_str(u.rating_unlocked_utc)},
-                    });
-                    return true;
-                }
+            if (const auto* u = store_.find_user_locked(id.user_id)) {
+                ok_json(resp, {
+                    {"all", {"all_ages", "R18", "AI", "Coser"}},
+                    {"switchable", {"all_ages", "R18", "AI", "Coser"}},
+                    {"gated", {"R18", "Coser"}},
+                    {"selected", core::normalize_rating_selection(u->rating_tags, !u->has_rating_scope, u->rating_unlocked)},
+                    {"locked", !u->rating_unlocked},
+                    {"unlockedUtc", nullable_str(u->rating_unlocked_utc)},
+                });
+                return true;
             }
         } else if (req.method == "POST") {
             auto body = parse_json_body(req);
             std::unique_lock lk(store_.mutex());
-            for (auto& u : store_.users_) {
-                if (u.id == id.user_id) {
-                    std::vector<std::string> tags;
-                    if (body.contains("tags") && body["tags"].is_array()) {
-                        for (const auto& t : body["tags"]) {
-                            if (!t.is_string()) continue;
-                            const auto choice = core::canonical_rating_choice(t.get<std::string>());
-                            if (!u.rating_unlocked && (choice == "R18" || choice == "Coser")) {
-                                err_json(resp, 403, "R18 与 Coser 需先用邀请码解锁");
-                                return true;
-                            }
-                            if (!choice.empty() && std::find(tags.begin(), tags.end(), choice) == tags.end()) {
-                                tags.push_back(choice);
-                            }
+            if (auto* u = store_.find_user_locked(id.user_id)) {
+                std::vector<std::string> tags;
+                if (body.contains("tags") && body["tags"].is_array()) {
+                    for (const auto& t : body["tags"]) {
+                        if (!t.is_string()) continue;
+                        const auto choice = core::canonical_rating_choice(t.get<std::string>());
+                        if (!u->rating_unlocked && (choice == "R18" || choice == "Coser")) {
+                            err_json(resp, 403, "R18 与 Coser 需先用邀请码解锁");
+                            return true;
+                        }
+                        if (!choice.empty() && std::find(tags.begin(), tags.end(), choice) == tags.end()) {
+                            tags.push_back(choice);
                         }
                     }
-                    if (tags.empty()) { err_json(resp, 400, "请至少选择一个显示类别"); return true; }
-                    u.rating_tags = std::move(tags);
-                    u.has_rating_scope = true;
-                    store_.save_users_locked();
-                    ok_json(resp, {{"ok", true}, {"ratingTags", u.rating_tags}});
-                    return true;
                 }
+                if (tags.empty()) { err_json(resp, 400, "请至少选择一个显示类别"); return true; }
+                u->rating_tags = std::move(tags);
+                u->has_rating_scope = true;
+                store_.save_users_locked();
+                ok_json(resp, {{"ok", true}, {"ratingTags", u->rating_tags}});
+                return true;
             }
         }
         return true;
@@ -864,16 +871,13 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         const auto day = store_.ensure_invite_code()["day"].get<std::string>();
         bool already_unlocked = false;
         std::unique_lock lk(store_.mutex());
-        for (auto& u : store_.users_) {
-            if (u.id == id.user_id) {
-                already_unlocked = u.rating_unlocked;
-                if (!u.rating_unlocked) {
-                    u.rating_unlocked = true;
-                    u.rating_unlocked_utc = core::now_utc_iso();
-                    u.rating_unlocked_day = day;
-                    store_.save_users_locked();
-                }
-                break;
+        if (auto* u = store_.find_user_locked(id.user_id)) {
+            already_unlocked = u->rating_unlocked;
+            if (!u->rating_unlocked) {
+                u->rating_unlocked = true;
+                u->rating_unlocked_utc = core::now_utc_iso();
+                u->rating_unlocked_day = day;
+                store_.save_users_locked();
             }
         }
         ok_json(resp, {{"ok", true}, {"unlocked", true}, {"alreadyUnlocked", already_unlocked},
@@ -885,32 +889,30 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         if (!require_user(resp, id)) return true;
         auto body = parse_json_body(req);
         std::unique_lock lk(store_.mutex());
-        for (auto& u : store_.users_) {
-            if (u.id == id.user_id) {
-                if (body.contains("username") && body["username"].is_string()) {
-                    std::string nu = normalize_bio(body["username"].get<std::string>());
-                    const size_t ulen = sakura::util::utf8_codepoints(nu);
-                    if (ulen < 3) { err_json(resp, 400, "用户名至少 3 个字符"); return true; }
-                    if (ulen > 24) { err_json(resp, 400, "用户名最多 24 个字符"); return true; }
-                    const auto name = core::to_lower_ascii(nu);
-                    for (const auto& other : store_.users_) {
-                        if (other.id != u.id && core::to_lower_ascii(other.username) == name) {
-                            err_json(resp, 400, "这个用户名已经被注册了");
-                            return true;
-                        }
+        if (auto* u = store_.find_user_locked(id.user_id)) {
+            if (body.contains("username") && body["username"].is_string()) {
+                std::string nu = normalize_bio(body["username"].get<std::string>());
+                const size_t ulen = sakura::util::utf8_codepoints(nu);
+                if (ulen < 3) { err_json(resp, 400, "用户名至少 3 个字符"); return true; }
+                if (ulen > 24) { err_json(resp, 400, "用户名最多 24 个字符"); return true; }
+                const auto name = core::to_lower_ascii(nu);
+                for (const auto& other : store_.users_) {
+                    if (other.id != u->id && core::to_lower_ascii(other.username) == name) {
+                        err_json(resp, 400, "这个用户名已经被注册了");
+                        return true;
                     }
-                    u.username = nu;
                 }
-                if (body.contains("bio") && body["bio"].is_string()) {
-                    std::string nb = normalize_bio(body["bio"].get<std::string>());
-                    if (sakura::util::utf8_codepoints(nb) > 20) { err_json(resp, 400, "个人简介最多 20 个字符"); return true; }
-                    u.bio = std::move(nb);
-                }
-                store_.save_users_locked();
-                ok_json(resp, {{"ok", true}, {"username", u.username}, {"bio", u.bio},
-                               {"user", {{"id", u.id}, {"username", u.username}, {"bio", u.bio}}}});
-                return true;
+                u->username = nu;
             }
+            if (body.contains("bio") && body["bio"].is_string()) {
+                std::string nb = normalize_bio(body["bio"].get<std::string>());
+                if (sakura::util::utf8_codepoints(nb) > 20) { err_json(resp, 400, "个人简介最多 20 个字符"); return true; }
+                u->bio = std::move(nb);
+            }
+            store_.save_users_locked();
+            ok_json(resp, {{"ok", true}, {"username", u->username}, {"bio", u->bio},
+                           {"user", {{"id", u->id}, {"username", u->username}, {"bio", u->bio}}}});
+            return true;
         }
         err_json(resp, 400, "账号不存在");
         return true;
@@ -964,16 +966,19 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
         return true;
     }
 
+    return false;
+}
+
+bool Router::handle_user_submissions(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/user/submissions" && req.method == "GET") {
         if (!require_user(resp, id)) return true;
         bool unrestricted;
         std::unordered_set<std::string> allowed;
         resolve_rating(id, unrestricted, allowed);
         std::shared_lock lk(store_.mutex());
-        const core::UserAccount* uptr = nullptr;
-        for (const auto& u : store_.users_) { if (u.id == id.user_id) { uptr = &u; break; } }
+        const core::UserAccount* uptr = store_.find_user_locked(id.user_id);
         auto can_view_image = [&](const core::ImageItem& im) {
-            return (im.visible || id.is_admin) && store_.image_allowed_by_rating_locked(im, unrestricted, allowed);
+            return (im.visible || id.is_admin) && core::image_allowed_by_rating(im, unrestricted, allowed);
         };
         json up = json::array(), sg = json::array(), dl = json::array();
         int pending = 0;
@@ -1149,7 +1154,7 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
             auto idx = store_.id_to_idx_.find(iid);
             if (idx == store_.id_to_idx_.end()) { err_json(resp, 404, "图片不存在"); return true; }
             const auto& im = store_.images_[idx->second];
-            if ((!im.visible && !id.is_admin) || !store_.image_allowed_by_rating_locked(im, unrestricted, allowed)) {
+            if ((!im.visible && !id.is_admin) || !core::image_allowed_by_rating(im, unrestricted, allowed)) {
                 err_json(resp, 404, "图片不存在");
                 return true;
             }
@@ -1206,7 +1211,7 @@ bool Router::handle_user(const http::Request& req, http::Response& resp, const I
             auto idx = store_.id_to_idx_.find(iid);
             if (idx == store_.id_to_idx_.end()) { err_json(resp, 404, "图片不存在"); return true; }
             const auto& im = store_.images_[idx->second];
-            if ((!im.visible && !id.is_admin) || !store_.image_allowed_by_rating_locked(im, unrestricted, allowed)) {
+            if ((!im.visible && !id.is_admin) || !core::image_allowed_by_rating(im, unrestricted, allowed)) {
                 err_json(resp, 404, "图片不存在");
                 return true;
             }

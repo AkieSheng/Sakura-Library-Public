@@ -5,15 +5,25 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
+#include <string_view>
 #include <type_traits>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -65,6 +75,35 @@ std::string today_local_date() {
 
 std::string to_lower_ascii(std::string s) {
     return sakura::util::to_lower_ascii(std::move(s));
+}
+
+bool natural_less(const std::string& a, const std::string& b) {
+    const auto is_digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+    const auto lower = [](unsigned char c) { return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c; };
+    size_t i = 0;
+    size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (is_digit(a[i]) && is_digit(b[j])) {
+            while (i < a.size() && a[i] == '0') ++i;
+            while (j < b.size() && b[j] == '0') ++j;
+            const size_t first_a = i;
+            const size_t first_b = j;
+            while (i < a.size() && is_digit(a[i])) ++i;
+            while (j < b.size() && is_digit(b[j])) ++j;
+            const size_t len_a = i - first_a;
+            const size_t len_b = j - first_b;
+            if (len_a != len_b) return len_a < len_b;
+            const int cmp = a.compare(first_a, len_a, b, first_b, len_b);
+            if (cmp != 0) return cmp < 0;
+        } else {
+            const auto ca = lower(a[i++]);
+            const auto cb = lower(b[j++]);
+            if (ca != cb) return ca < cb;
+        }
+    }
+    if (i != a.size() || j != b.size()) return i == a.size();
+    if (a.size() != b.size()) return a.size() < b.size();
+    return a < b;
 }
 
 std::vector<std::string> split_tags(const std::string& raw) {
@@ -168,6 +207,12 @@ std::string normalize_tag(const std::string& raw) {
     return out;
 }
 
+static void normalize_unique_tags(std::vector<std::string>& tags, const std::string& excluded_key = {}) {
+    std::unordered_set<std::string> seen{excluded_key, ""};
+    for (auto& tag : tags) tag = normalize_tag(tag);
+    std::erase_if(tags, [&](const auto& tag) { return !seen.insert(to_lower_ascii(tag)).second; });
+}
+
 std::vector<std::string> folder_tags(const std::string& folder) {
     std::vector<std::string> tags;
     std::unordered_set<std::string> seen;
@@ -177,6 +222,17 @@ std::vector<std::string> folder_tags(const std::string& folder) {
         auto tag = normalize_tag(segment);
         if (!tag.empty() && seen.insert(to_lower_ascii(tag)).second) tags.push_back(std::move(tag));
     }
+    return tags;
+}
+
+std::vector<std::string> Store::folder_tags_for_locked(const std::string& folder) const {
+    auto tags = core::folder_tags(folder);
+    std::erase_if(tags, [&](const auto& tag) {
+        const auto key = to_lower_ascii(tag);
+        return std::any_of(no_tag_folders_.begin(), no_tag_folders_.end(), [&](const auto& excluded) {
+            return to_lower_ascii(excluded) == key;
+        });
+    });
     return tags;
 }
 
@@ -210,6 +266,62 @@ ImageTagUpdate edit_image_tags(ImageItem& image, const ImageTagEdit& edit) {
     return update;
 }
 
+std::string Store::canonicalize_tag_locked(const std::string& raw,
+                                           const std::vector<TagVocabEntry>* vocab_override) const {
+    auto tag = normalize_tag(raw);
+    if (tag.empty()) return tag;
+    const auto key = to_lower_ascii(tag);
+    const TagVocabEntry* match = nullptr;
+    bool ambiguous = false;
+    const auto& vocab = vocab_override ? *vocab_override : tag_vocab_;
+    for (const auto& entry : vocab) {
+        if (to_lower_ascii(entry.key) == key) return entry.key;
+        if (std::any_of(entry.aliases.begin(), entry.aliases.end(), [&](const auto& alias) {
+            return to_lower_ascii(alias) == key;
+        })) {
+            ambiguous = match != nullptr;
+            match = &entry;
+        }
+    }
+    return match && !ambiguous ? match->key : tag;
+}
+
+std::vector<std::string> Store::expand_implies_locked(const std::vector<std::string>& tags,
+                                                       const std::vector<TagVocabEntry>* vocab_override) const {
+    const auto& vocab = vocab_override ? *vocab_override : tag_vocab_;
+    std::unordered_map<std::string, const TagVocabEntry*> vocab_by_key;
+    for (const auto& entry : vocab) vocab_by_key.emplace(to_lower_ascii(entry.key), &entry);
+
+    std::vector<std::string> expanded;
+    std::unordered_set<std::string> visited;
+    auto enqueue = [&](const std::string& raw) {
+        auto tag = canonicalize_tag_locked(raw, vocab_override);
+        if (!tag.empty() && visited.insert(to_lower_ascii(tag)).second) expanded.push_back(std::move(tag));
+    };
+    for (const auto& tag : tags) enqueue(tag);
+    for (size_t i = 0; i < expanded.size(); ++i) {
+        const auto entry = vocab_by_key.find(to_lower_ascii(expanded[i]));
+        if (entry == vocab_by_key.end()) continue;
+        for (const auto& implied : entry->second->implies) enqueue(implied);
+    }
+    return expanded;
+}
+
+ImageTagUpdate Store::build_tag_update_locked(ImageItem& image, const ImageTagEdit& edit,
+                                             bool expand_implies,
+                                             const std::vector<TagVocabEntry>* vocab_override) const {
+    ImageTagEdit normalized_edit = edit;
+    for (auto& tag : normalized_edit.add) tag = canonicalize_tag_locked(tag, vocab_override);
+    for (auto& tag : normalized_edit.remove) tag = canonicalize_tag_locked(tag, vocab_override);
+    if (expand_implies) {
+        normalized_edit.add = expand_implies_locked(normalized_edit.add, vocab_override);
+        std::unordered_set<std::string> removed;
+        for (const auto& tag : normalized_edit.remove) removed.insert(to_lower_ascii(tag));
+        std::erase_if(normalized_edit.add, [&](const auto& tag) { return removed.contains(to_lower_ascii(tag)); });
+    }
+    return edit_image_tags(image, normalized_edit);
+}
+
 bool replace_tag(std::vector<std::string>& tags, const std::string& from, const std::string& to) {
     const auto source = to_lower_ascii(from);
     const auto target = to_lower_ascii(to);
@@ -229,15 +341,13 @@ size_t upsert_tag_vocab(std::vector<TagVocabEntry>& vocab, std::vector<TagVocabE
     for (auto& entry : entries) {
         entry.key = normalize_tag(entry.key);
         if (entry.key.empty()) continue;
-        if (entry.category != "work" && entry.category != "character" && entry.category != "rating") {
+        if (entry.category != "work" && entry.category != "character" && entry.category != "artist" &&
+            entry.category != "rating" && entry.category != "meta") {
             entry.category = "meta";
         }
         auto key = to_lower_ascii(entry.key);
-        std::unordered_set<std::string> aliases{key};
-        for (auto& alias : entry.aliases) alias = normalize_tag(alias);
-        std::erase_if(entry.aliases, [&](const auto& alias) {
-            return alias.empty() || !aliases.insert(to_lower_ascii(alias)).second;
-        });
+        normalize_unique_tags(entry.aliases, key);
+        normalize_unique_tags(entry.implies, key);
         auto [it, inserted] = index.emplace(std::move(key), vocab.size());
         if (inserted) vocab.push_back(std::move(entry));
         else vocab[it->second] = std::move(entry);
@@ -248,7 +358,8 @@ size_t upsert_tag_vocab(std::vector<TagVocabEntry>& vocab, std::vector<TagVocabE
 
 void rename_tag_vocab(std::vector<TagVocabEntry>& vocab, const std::string& from, const std::string& to) {
     const auto source = to_lower_ascii(from);
-    const auto target = to_lower_ascii(to);
+    const auto replacement = normalize_tag(to);
+    const auto target = to_lower_ascii(replacement);
     if (source == target) return;
     TagVocabEntry old;
     std::erase_if(vocab, [&](const auto& entry) {
@@ -256,6 +367,16 @@ void rename_tag_vocab(std::vector<TagVocabEntry>& vocab, const std::string& from
         old = entry;
         return true;
     });
+    auto update_implies = [&](TagVocabEntry& entry) {
+        bool changed = false;
+        for (auto& tag : entry.implies) {
+            if (to_lower_ascii(tag) != source) continue;
+            tag = replacement;
+            changed = true;
+        }
+        if (changed) normalize_unique_tags(entry.implies, to_lower_ascii(entry.key));
+    };
+    for (auto& entry : vocab) update_implies(entry);
     if (target.empty()) return;
 
     auto found = std::find_if(vocab.begin(), vocab.end(), [&](const auto& entry) {
@@ -266,19 +387,21 @@ void rename_tag_vocab(std::vector<TagVocabEntry>& vocab, const std::string& from
         if (next.zh.empty()) next.zh = old.zh;
         if (next.en.empty()) next.en = old.en;
         next.aliases.insert(next.aliases.end(), old.aliases.begin(), old.aliases.end());
+        next.implies.insert(next.implies.end(), old.implies.begin(), old.implies.end());
     }
-    next.key = to;
+    next.key = replacement;
+    update_implies(next);
     next.aliases.push_back(from);
     upsert_tag_vocab(vocab, {std::move(next)});
 }
 
 static json tag_vocab_display(const TagVocabEntry& entry) {
-    return {{"key", entry.key}, {"zh", entry.zh}, {"en", entry.en}, {"category", entry.category}};
+    return {{"key", entry.key}, {"zh", entry.zh}, {"en", entry.en}, {"category", entry.category},
+            {"aliases", entry.aliases}, {"implies", entry.implies}};
 }
 
 void to_json(json& j, const TagVocabEntry& entry) {
     j = tag_vocab_display(entry);
-    j["aliases"] = entry.aliases;
 }
 
 void from_json(const json& j, TagVocabEntry& entry) {
@@ -287,6 +410,7 @@ void from_json(const json& j, TagVocabEntry& entry) {
     entry.en = j.value("en", "");
     entry.category = j.value("category", "meta");
     entry.aliases = j.value("aliases", std::vector<std::string>{});
+    entry.implies = j.value("implies", std::vector<std::string>{});
 }
 
 static void to_json(json& j, const TagBatchItem& item) {
@@ -321,7 +445,8 @@ void to_json(json& j, const AutotagTask& task) {
          {"danbooruId", task.danbooru_id}, {"suggestedTags", task.suggested_tags},
          {"suggestedVocab", task.suggested_vocab}, {"ratingSuggestion", task.rating_suggestion},
          {"rawTags", task.raw_tags}, {"note", task.note}, {"error", task.error}, {"createdUtc", task.created_utc},
-         {"updatedUtc", task.updated_utc}, {"appliedBatchId", task.applied_batch_id}};
+         {"updatedUtc", task.updated_utc}, {"appliedBatchId", task.applied_batch_id},
+         {"mode", task.mode}, {"artist", task.artist}, {"claimedEpoch", task.claimed_epoch}};
 }
 
 void from_json(const json& j, AutotagTask& task) {
@@ -342,6 +467,9 @@ void from_json(const json& j, AutotagTask& task) {
     task.created_utc = j.value("createdUtc", "");
     task.updated_utc = j.value("updatedUtc", "");
     task.applied_batch_id = j.value("appliedBatchId", "");
+    task.mode = j.value("mode", "");
+    task.artist = j.value("artist", "");
+    task.claimed_epoch = j.value("claimedEpoch", int64_t{0});
 }
 
 // 兼容读取 .NET PascalCase 与 camelCase 字段
@@ -425,30 +553,71 @@ static void keep_last(std::vector<T>& items, size_t limit) {
     if (items.size() > limit) items.erase(items.begin(), items.end() - limit);
 }
 
-static void write_json_atomic(const fs::path& p, const json& j) {
-    fs::create_directories(p.parent_path());
+void write_file_atomic(const fs::path& p, std::string_view data, bool owner_only) {
+    if (!p.parent_path().empty()) fs::create_directories(p.parent_path());
     fs::path tmp = p;
     tmp += "." + crypto::random_hex(8) + ".tmp";
+    FILE* fp = nullptr;
     try {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        ofs.exceptions(std::ios::failbit | std::ios::badbit);
-        ofs << j.dump(2);
-        ofs.close();
+#ifdef _WIN32
+        fp = _wfopen(tmp.c_str(), L"wb");
+#else
+        fp = std::fopen(tmp.c_str(), "wb");
+#endif
+        if (!fp) throw std::runtime_error("could not open temp file");
+#ifndef _WIN32
+        if (owner_only) {
+            std::error_code perm_ec;
+            fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, perm_ec);
+            if (perm_ec) throw fs::filesystem_error("permissions", tmp, perm_ec);
+        }
+#else
+        (void)owner_only;
+#endif
+        if (!data.empty() && std::fwrite(data.data(), 1, data.size(), fp) != data.size()) {
+            throw std::runtime_error("could not write temp file");
+        }
+        if (std::fflush(fp) != 0) throw std::runtime_error("could not flush temp file");
+#ifdef _WIN32
+        if (_commit(_fileno(fp)) != 0) throw std::runtime_error("could not commit temp file");
+#else
+        if (::fsync(::fileno(fp)) != 0) throw std::runtime_error("could not fsync temp file");
+#endif
+        if (std::fclose(fp) != 0) {
+            fp = nullptr;
+            throw std::runtime_error("could not close temp file");
+        }
+        fp = nullptr;
         std::error_code ec;
         if (!sakura::util::replace_file_atomic(tmp, p, ec)) {
             throw fs::filesystem_error("replace", tmp, p, ec);
         }
+#ifndef _WIN32
+        const fs::path dir = p.parent_path().empty() ? fs::path(".") : p.parent_path();
+        const int dfd = ::open(dir.c_str(), O_RDONLY);
+        if (dfd >= 0) {
+            ::fsync(dfd);
+            ::close(dfd);
+        }
+#endif
     } catch (...) {
+        if (fp) std::fclose(fp);
         sakura::util::remove_quiet(tmp);
         throw;
     }
 }
 
+static void write_json_atomic(const fs::path& p, const json& j) {
+    write_file_atomic(p, j.dump(2), false);
+}
+
 Store::Store(Paths paths) : paths_(std::move(paths)) {}
 
 Store::~Store() {
-    std::lock_guard lk(scan_thread_mtx_);
+    stop_requested_.store(true);
+    std::scoped_lock lk(scan_thread_mtx_, phash_thread_mtx_);
     if (scan_thread_.joinable()) scan_thread_.join();
+    if (phash_thread_.joinable()) phash_thread_.join();
 }
 
 bool Store::init() {
@@ -539,6 +708,7 @@ void Store::load_all_locked() {
             im.id = jstr(item, "id", "Id");
             im.path = jstr(item, "path", "Path");
             im.folder = jstr(item, "folder", "Folder");
+            im.extra_folders = jstrvec(item, "extraFolders", "ExtraFolders");
             im.tags = jstrvec(item, "tags", "Tags");
             im.size = ji64(item, "size", "Size");
             im.width = jint(item, "width", "Width");
@@ -548,6 +718,11 @@ void Store::load_all_locked() {
             im.added_utc = jstr(item, "addedUtc", "AddedUtc");
             im.modified_utc = jstr(item, "modifiedUtc", "ModifiedUtc");
             im.observed_utc = jstr(item, "observedUtc", "ObservedUtc");
+            im.source_url = jstr(item, "sourceUrl", "SourceUrl");
+            im.autotag_checked_utc = jstr(item, "autotagCheckedUtc", "AutotagCheckedUtc");
+            im.pixiv_id = jstr(item, "pixivId", "PixivId");
+            im.danbooru_id = jstr(item, "danbooruId", "DanbooruId");
+            im.artist = jstr(item, "artist", "Artist");
             if (im.id.empty() || im.path.empty()) throw std::runtime_error("Invalid image in library.json");
             images_.push_back(std::move(im));
         }
@@ -628,10 +803,24 @@ void Store::load_all_locked() {
     }
 
     // 7. folders.json
+    series_folders_.clear();
     if (read_json_file(paths_.data_dir / "folders.json", j) ||
         read_json_file(paths_.data_dir / "index-options.json", j)) {
         exclude_folders_ = jstrvec(j, "exclude", "Exclude");
         max_depth_ = jint(j, "maxDepth", "MaxDepth", 6);
+        if (const auto* folders = jarray(j, "noTagFolders", "NoTagFolders")) {
+            no_tag_folders_ = folders->get<std::vector<std::string>>();
+            normalize_unique_tags(no_tag_folders_);
+        }
+        series_folders_ = jstrvec(j, "seriesFolders", "SeriesFolders");
+        {
+            std::unordered_set<std::string> seen;
+            std::erase_if(series_folders_, [&](auto& folder) {
+                std::replace(folder.begin(), folder.end(), '\\', '/');
+                folder = sakura::util::trim(folder);
+                return folder.empty() || !seen.insert(to_lower_ascii(folder)).second;
+            });
+        }
     }
 
     // 8. review.json
@@ -778,11 +967,18 @@ void Store::rebuild_index_map_locked() {
     }
 }
 
+static void add_image_source_fields(json& entry, const ImageItem& image) {
+    if (!image.source_url.empty()) entry["sourceUrl"] = image.source_url;
+    if (!image.pixiv_id.empty()) entry["pixivId"] = image.pixiv_id;
+    if (!image.danbooru_id.empty()) entry["danbooruId"] = image.danbooru_id;
+    if (!image.artist.empty()) entry["artist"] = image.artist;
+}
+
 static json library_document(const std::vector<ImageItem>& images, const std::vector<std::string>& extra_tags,
                              int64_t revision, const std::string& last_index_utc) {
     json arr = json::array();
     for (const auto& im : images) {
-        arr.push_back({
+        json entry = {
             {"id", im.id},
             {"path", im.path},
             {"folder", im.folder},
@@ -795,7 +991,11 @@ static json library_document(const std::vector<ImageItem>& images, const std::ve
             {"addedUtc", im.added_utc},
             {"modifiedUtc", im.modified_utc},
             {"observedUtc", im.observed_utc},
-        });
+        };
+        if (!im.extra_folders.empty()) entry["extraFolders"] = im.extra_folders;
+        if (!im.autotag_checked_utc.empty()) entry["autotagCheckedUtc"] = im.autotag_checked_utc;
+        add_image_source_fields(entry, im);
+        arr.push_back(std::move(entry));
     }
     return {
         {"schemaVersion", 1},
@@ -871,27 +1071,94 @@ void Store::save_autotag_queue_locked() {
 }
 
 void Store::commit_tag_write_locked(TagWrite write) {
+    // 变更任何内存状态前先确认目标持久化文件完好，并优先落盘附属文件，避免异常时内存与磁盘分叉。
+    if (write.batches && tag_batches_corrupt_) {
+        throw std::runtime_error("tag-batches.json is corrupt; refusing to apply write");
+    }
+    if (write.vocab && tag_vocab_corrupt_) {
+        throw std::runtime_error("tag-vocab.json is corrupt; refusing to apply write");
+    }
+    if (write.queue && autotag_queue_corrupt_) {
+        throw std::runtime_error("autotag-queue.json is corrupt; refusing to apply write");
+    }
+    if (write.batches) {
+        keep_last(*write.batches, max_tag_batches);
+        write_json_atomic(paths_.data_dir / "tag-batches.json", {{"schemaVersion", 1}, {"batches", *write.batches}});
+    }
+    if (write.vocab) {
+        write_json_atomic(paths_.data_dir / "tag-vocab.json", {{"schemaVersion", 1}, {"entries", *write.vocab}});
+    }
+    if (write.queue) {
+        keep_last(*write.queue, max_autotag_tasks);
+        write_json_atomic(paths_.data_dir / "autotag-queue.json", {{"schemaVersion", 1}, {"tasks", *write.queue}});
+    }
+
+    const int64_t prev_revision = revision_;
+    std::vector<std::pair<ImageItem*, std::pair<std::vector<std::string>, bool>>> prev_images;
+    std::optional<std::vector<std::string>> prev_extra_tags;
+    struct PrevMeta {
+        ImageItem* image;
+        std::string source_url;
+        std::string pixiv_id;
+        std::string danbooru_id;
+        std::string artist;
+        std::string checked_utc;
+    };
+    std::vector<PrevMeta> prev_meta;
+    prev_images.reserve(write.images.size());
     for (auto& item : write.images) {
+        prev_images.emplace_back(item.image, std::make_pair(item.image->tags, item.image->visible));
         item.image->tags = std::move(item.tags);
         item.image->visible = item.visible;
     }
-    if (write.extra_tags) extra_tags_ = std::move(*write.extra_tags);
-    if (write.bump_revision || !write.images.empty() || write.extra_tags) {
+    if (write.extra_tags) {
+        prev_extra_tags.emplace(std::move(extra_tags_));
+        extra_tags_ = std::move(*write.extra_tags);
+    }
+    bool image_metadata_changed = false;
+    auto apply_metadata = [&](std::string& current, std::string& next) {
+        if (next.empty() || next == current) return;
+        current = std::move(next);
+        image_metadata_changed = true;
+    };
+    prev_meta.reserve(write.sources.size() + write.checked_images.size());
+    for (auto& item : write.sources) {
+        prev_meta.push_back({item.image, item.image->source_url, item.image->pixiv_id,
+                             item.image->danbooru_id, item.image->artist, item.image->autotag_checked_utc});
+        apply_metadata(item.image->source_url, item.source_url);
+        apply_metadata(item.image->pixiv_id, item.pixiv_id);
+        apply_metadata(item.image->danbooru_id, item.danbooru_id);
+        apply_metadata(item.image->artist, item.artist);
+    }
+    for (auto& [image, timestamp] : write.checked_images) {
+        prev_meta.push_back({image, image->source_url, image->pixiv_id,
+                             image->danbooru_id, image->artist, image->autotag_checked_utc});
+        apply_metadata(image->autotag_checked_utc, timestamp);
+    }
+    if (write.bump_revision || !write.images.empty() || write.extra_tags || image_metadata_changed) {
         ++revision_;
-        save_library_locked();
+        try {
+            save_library_locked();
+        } catch (...) {
+            revision_ = prev_revision;
+            for (auto& [img_ptr, old_val] : prev_images) {
+                img_ptr->tags = std::move(old_val.first);
+                img_ptr->visible = old_val.second;
+            }
+            if (prev_extra_tags) extra_tags_ = std::move(*prev_extra_tags);
+            for (auto it = prev_meta.rbegin(); it != prev_meta.rend(); ++it) {
+                it->image->source_url = std::move(it->source_url);
+                it->image->pixiv_id = std::move(it->pixiv_id);
+                it->image->danbooru_id = std::move(it->danbooru_id);
+                it->image->artist = std::move(it->artist);
+                it->image->autotag_checked_utc = std::move(it->checked_utc);
+            }
+            throw;
+        }
     }
-    if (write.batches) {
-        tag_batches_ = std::move(*write.batches);
-        save_tag_batches_locked();
-    }
-    if (write.vocab) {
-        tag_vocab_ = std::move(*write.vocab);
-        save_tag_vocab_locked();
-    }
-    if (write.queue) {
-        autotag_queue_ = std::move(*write.queue);
-        save_autotag_queue_locked();
-    }
+    if (write.batches) tag_batches_ = std::move(*write.batches);
+    if (write.vocab) tag_vocab_ = std::move(*write.vocab);
+    if (write.queue) autotag_queue_ = std::move(*write.queue);
 }
 
 json Store::settings_json_locked() const {
@@ -1022,7 +1289,8 @@ void Store::save_backgrounds_locked() {
 
 void Store::save_index_options_locked() {
     write_json_atomic(paths_.data_dir / "folders.json",
-                      json{{"exclude", exclude_folders_}, {"maxDepth", max_depth_}});
+                      json{{"exclude", exclude_folders_}, {"maxDepth", max_depth_},
+                           {"noTagFolders", no_tag_folders_}, {"seriesFolders", series_folders_}});
 }
 
 void Store::append_move_log_locked(const json& entry) {
@@ -1052,6 +1320,14 @@ AdminAccount Store::admin_copy() {
     return admin_;
 }
 
+std::string Store::default_tag_rules() {
+    return kDefaultTagRules;
+}
+
+std::string Store::default_upload_rules() {
+    return kDefaultUploadRules;
+}
+
 std::string Store::effective_tag_rules_locked() const {
     const auto text = sakura::util::trim(settings_.tag_rules);
     return text.empty() ? kDefaultTagRules : text;
@@ -1075,52 +1351,281 @@ static std::string modified_utc(fs::file_time_type modified) {
     return formatted;
 }
 
-static std::string normalize_folder_tag(const std::string& name) {
-    std::istringstream parts(name);
-    std::string tag, word;
-    while (parts >> word) {
-        if (!tag.empty()) tag += ' ';
-        tag += word;
+static std::string normalize_scan_folder(const fs::path& root, std::string filter) {
+    std::replace(filter.begin(), filter.end(), '\\', '/');
+    if (filter.find(':') != std::string::npos) throw std::runtime_error("Invalid folder filter");
+    fs::path relative;
+    std::istringstream segments(filter);
+    std::string segment;
+    while (std::getline(segments, segment, '/')) {
+        if (segment == "..") throw std::runtime_error("Invalid folder filter");
+        if (!segment.empty() && segment != ".") relative /= path_from_utf8(segment);
     }
-
-    // C# 的标签长度按 UTF-16 码元计算。
-    size_t pos = 0;
-    int units = 0;
-    while (pos < tag.size()) {
-        const auto first = static_cast<unsigned char>(tag[pos]);
-        const auto bytes = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-        units += bytes == 4 ? 2 : 1;
-        if (units > 40) break;
-        pos += bytes;
+    auto path = root;
+    for (const auto& part : relative) {
+        path /= part;
+        const auto status = fs::symlink_status(path);
+        if (fs::is_symlink(status)) throw std::runtime_error("Invalid folder filter");
+        if (!fs::is_directory(status)) break;
     }
-    return tag.substr(0, pos);
+    auto normalized = utf8_path(relative);
+    if (normalized == "未分类" && !fs::is_directory(path)) throw std::runtime_error("Invalid folder filter");
+    return normalized;
 }
 
-ScanResult Store::reindex(bool force_full) {
+static void sync_scan_folder_tags(ImageItem& image, const std::unordered_set<std::string>& no_tags,
+                                  const std::vector<std::string>& old_tags = {}) {
+    std::unordered_set<std::string> remove;
+    for (const auto& tag : old_tags) remove.insert(to_lower_ascii(tag));
+    std::erase_if(image.tags, [&](const auto& tag) { return remove.contains(to_lower_ascii(tag)); });
+
+    std::unordered_set<std::string> present = no_tags;
+    for (const auto& tag : image.tags) present.insert(to_lower_ascii(tag));
+    for (auto& tag : core::folder_tags(image.folder)) {
+        if (present.insert(to_lower_ascii(tag)).second) image.tags.push_back(std::move(tag));
+    }
+    sort_tags(image.tags);
+}
+
+ScanResult Store::reindex(bool force_full, const std::string& folder_filter) {
+    const auto norm_filter = normalize_scan_folder(paths_.source_root, folder_filter);
     if (scan_running_.exchange(true)) {
         std::shared_lock lk(mtx_);
         return last_scan_;
     }
-    return reindex_body(force_full);
+    return reindex_body(force_full, norm_filter);
 }
 
-bool Store::start_reindex_async(bool force_full) {
+bool Store::start_reindex_async(bool force_full, const std::string& folder_filter) {
     std::lock_guard lk(scan_thread_mtx_);
+    const auto norm_filter = normalize_scan_folder(paths_.source_root, folder_filter);
     if (scan_running_.exchange(true)) return false;
-    if (scan_thread_.joinable()) scan_thread_.join();
-    scan_thread_ = std::thread([this, force_full]() {
-        try {
-            reindex_body(force_full);
-        } catch (const std::exception& ex) {
-            std::unique_lock lock(mtx_);
-            scan_log_.push_back("[" + now_utc_iso() + "] failed: " + ex.what());
-            if (scan_log_.size() > 50) scan_log_.erase(scan_log_.begin());
-        }
-    });
+    try {
+        if (scan_thread_.joinable()) scan_thread_.join();
+        scan_thread_ = std::thread([this, force_full, norm_filter]() {
+            try {
+                reindex_body(force_full, norm_filter);
+            } catch (const std::exception& ex) {
+                std::unique_lock lock(mtx_);
+                scan_log_.push_back("[" + now_utc_iso() + "] failed: " + ex.what());
+                if (scan_log_.size() > 50) scan_log_.erase(scan_log_.begin());
+            }
+        });
+    } catch (const std::exception& ex) {
+        scan_running_.store(false);
+        std::unique_lock lock(mtx_);
+        scan_log_.push_back("[" + now_utc_iso() + "] failed to start scan: " + ex.what());
+        if (scan_log_.size() > 50) scan_log_.erase(scan_log_.begin());
+        return false;
+    }
     return true;
 }
 
-ScanResult Store::reindex_body(bool force_full) {
+bool Store::start_phash_scan_async(int max_distance) {
+    max_distance = std::clamp(max_distance, 0, 16);
+    std::lock_guard thread_lock(phash_thread_mtx_);
+    {
+        std::unique_lock lk(mtx_);
+        if (phash_running_.exchange(true)) return false;
+        phash_current_.store(0);
+        phash_total_.store(0);
+        phash_last_error_.clear();
+    }
+    try {
+        if (phash_thread_.joinable()) phash_thread_.join();
+        phash_thread_ = std::thread(&Store::phash_scan_body, this, max_distance);
+    } catch (const std::exception& ex) {
+        std::unique_lock lk(mtx_);
+        phash_running_.store(false);
+        phash_last_error_ = ex.what();
+        return false;
+    }
+    return true;
+}
+
+void Store::phash_scan_body(int max_distance) {
+    const struct ResetScan {
+        std::atomic<bool>& running;
+        ~ResetScan() { running.store(false); }
+    } reset{phash_running_};
+
+    try {
+        struct ScanImage {
+            std::string id, path, name, modified_utc, folder;
+            std::vector<std::string> tags;
+            int64_t size;
+            int w, h, likes;
+            uint64_t hash = 0;
+
+            int64_t area() const { return static_cast<int64_t>(w) * h; }
+        };
+        std::vector<ScanImage> snapshot;
+        fs::path source_root, cache_path;
+        {
+            std::shared_lock lk(mtx_);
+            source_root = paths_.source_root;
+            cache_path = paths_.data_dir / "phash-cache.json";
+            snapshot.reserve(images_.size());
+            for (const auto& im : images_) {
+                snapshot.push_back({im.id, im.path, im.file_name(), im.modified_utc, im.folder, im.tags,
+                                    im.size, im.width, im.height, image_likes_locked(im.id)});
+            }
+            phash_total_.store(static_cast<int>(snapshot.size()));
+        }
+
+        json cached_hashes = json::object();
+        try {
+            json cache;
+            if (read_json_file(cache_path, cache) && cache["schemaVersion"] == 1) {
+                auto hashes = cache.find("hashes");
+                if (hashes != cache.end() && hashes->is_object()) cached_hashes = std::move(*hashes);
+            }
+        } catch (const std::runtime_error&) {
+            // 缓存可从磁盘图片文件重建。
+        }
+
+        json updated_hashes = json::object();
+        std::vector<const ScanImage*> valid;
+        valid.reserve(snapshot.size());
+        for (auto& im : snapshot) {
+            if (stop_requested_.load()) return;
+            const auto cached = cached_hashes.find(im.id);
+            bool hit = false;
+            if (cached != cached_hashes.end() && cached->is_object()) {
+                const auto hash = cached->find("hash");
+                const auto size = cached->find("size");
+                const auto modified = cached->find("modifiedUtc");
+                if (hash != cached->end() && hash->is_string() &&
+                    size != cached->end() && size->is_number_integer() && *size == im.size &&
+                    modified != cached->end() && *modified == im.modified_utc) {
+                    const auto& hex = hash->get_ref<const std::string&>();
+                    if (hex.size() == 16 && hex.find_first_not_of("0123456789abcdef") == std::string::npos) {
+                        hit = std::from_chars(hex.data(), hex.data() + hex.size(), im.hash, 16).ec == std::errc{};
+                    }
+                }
+            }
+            if (hit) {
+                updated_hashes[im.id] = *cached;
+                valid.push_back(&im);
+            } else if (img::compute_dhash64(utf8_path(source_root / path_from_utf8(im.path)), im.hash)) {
+                std::string hex(16, '0');
+                uint64_t value = im.hash;
+                for (auto digit = hex.rbegin(); digit != hex.rend(); ++digit) {
+                    *digit = "0123456789abcdef"[value & 0xf];
+                    value >>= 4;
+                }
+                updated_hashes[im.id] = {{"hash", std::move(hex)}, {"size", im.size}, {"modifiedUtc", im.modified_utc}};
+                valid.push_back(&im);
+            }
+            ++phash_current_;
+        }
+        write_json_atomic(cache_path, {{"schemaVersion", 1}, {"hashes", std::move(updated_hashes)}});
+
+        std::vector<size_t> parent(valid.size());
+        std::iota(parent.begin(), parent.end(), size_t{0});
+        std::vector<size_t> component_size(valid.size(), 1);
+        const auto root = [&](size_t index) {
+            while (parent[index] != index) {
+                parent[index] = parent[parent[index]];
+                index = parent[index];
+            }
+            return index;
+        };
+        for (size_t i = 0; i < valid.size(); ++i) {
+            if (stop_requested_.load()) return;
+            for (size_t j = i + 1; j < valid.size(); ++j) {
+                if (img::hamming_distance64(valid[i]->hash, valid[j]->hash) > max_distance) continue;
+                size_t a = root(i);
+                size_t b = root(j);
+                if (a == b) continue;
+                if (component_size[a] < component_size[b]) std::swap(a, b);
+                parent[b] = a;
+                component_size[a] += component_size[b];
+            }
+        }
+
+        std::unordered_map<size_t, std::vector<const ScanImage*>> components;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            const size_t leader = root(i);
+            if (component_size[leader] >= 2) components[leader].push_back(valid[i]);
+        }
+        std::vector<std::vector<const ScanImage*>> groups;
+        groups.reserve(components.size());
+        for (auto& [_, members] : components) {
+            std::sort(members.begin(), members.end(), [](const ScanImage* a, const ScanImage* b) {
+                if (a->area() != b->area()) return a->area() > b->area();
+                if (a->size != b->size) return a->size > b->size;
+                if (a->modified_utc != b->modified_utc) return a->modified_utc > b->modified_utc;
+                return a->id < b->id;
+            });
+            groups.push_back(std::move(members));
+        }
+        std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {
+            if (a.front()->area() != b.front()->area()) return a.front()->area() > b.front()->area();
+            if (a.size() != b.size()) return a.size() > b.size();
+            return a.front()->id < b.front()->id;
+        });
+        if (groups.size() > 100) groups.resize(100);
+
+        json result = json::array();
+        for (const auto& group : groups) {
+            const auto* best = group.front();
+            json items = json::array();
+            for (const auto* im : group) {
+                items.push_back({
+                    {"id", im->id}, {"name", im->name}, {"folder", im->folder},
+                    {"w", im->w}, {"h", im->h}, {"size", im->size}, {"tags", im->tags},
+                    {"likes", im->likes}, {"thumb", "/img/" + im->id + "/480.jpg"},
+                    {"distance", img::hamming_distance64(best->hash, im->hash)},
+                });
+            }
+            result.push_back({{"bestId", best->id}, {"items", std::move(items)}});
+        }
+
+        auto finished_utc = now_utc_iso();
+        std::unique_lock lk(mtx_);
+        phash_max_dist_ = max_distance;
+        phash_groups_ = std::move(result);
+        phash_finished_utc_ = std::move(finished_utc);
+        phash_last_error_.clear();
+    } catch (const std::exception& ex) {
+        std::unique_lock lk(mtx_);
+        phash_last_error_ = ex.what();
+    }
+}
+
+json Store::phash_status() const {
+    std::shared_lock lk(mtx_);
+    return {
+        {"running", phash_running_.load()},
+        {"current", phash_current_.load()},
+        {"total", phash_total_.load()},
+        {"maxDistance", phash_max_dist_},
+        {"groupCount", phash_groups_.size()},
+        {"groups", phash_groups_},
+        {"finishedUtc", phash_finished_utc_},
+        {"error", phash_last_error_},
+    };
+}
+
+void Store::prune_phash_groups_locked(const std::unordered_set<std::string>& removed_ids) {
+    if (removed_ids.empty() || !phash_groups_.is_array()) return;
+    json next = json::array();
+    for (auto& group : phash_groups_) {
+        if (!group.contains("items") || !group["items"].is_array()) continue;
+        json kept = json::array();
+        for (auto& item : group["items"]) {
+            if (!removed_ids.contains(item.value("id", ""))) kept.push_back(std::move(item));
+        }
+        if (kept.size() < 2) continue;
+        group["bestId"] = kept[0].value("id", "");
+        group["items"] = std::move(kept);
+        next.push_back(std::move(group));
+    }
+    phash_groups_ = std::move(next);
+}
+
+ScanResult Store::reindex_body(bool force_full, const std::string& norm_filter) {
     const struct ResetScan {
         std::atomic<bool>& running;
         ~ResetScan() { running.store(false); }
@@ -1130,19 +1635,17 @@ ScanResult Store::reindex_body(bool force_full) {
 
     const auto started = std::chrono::steady_clock::now();
     ScanResult res;
-    std::vector<std::string> excludes, extra_tags;
+    std::vector<std::string> excludes, no_tags;
     std::vector<ImageItem> previous;
     bool canonical;
     std::unordered_map<std::string, std::string> aliases, source_aliases;
-    int64_t revision;
     int depth;
     {
         std::shared_lock lk(mtx_);
         excludes = exclude_folders_;
         depth = max_depth_;
         previous = images_;
-        extra_tags = extra_tags_;
-        revision = revision_;
+        no_tags = no_tag_folders_;
         canonical = canonical_ids_;
         aliases = image_id_aliases_;
         source_aliases = source_path_aliases_;
@@ -1156,12 +1659,39 @@ ScanResult Store::reindex_body(bool force_full) {
         old_by_path.emplace(im.path, &im);
     }
     std::unordered_set<std::string> excluded;
-    for (const auto& folder : excludes) excluded.insert(to_lower_ascii(normalize_folder_tag(folder)));
+    for (const auto& folder : excludes) excluded.insert(to_lower_ascii(normalize_tag(folder)));
+    std::unordered_set<std::string> no_tag_keys;
+    for (const auto& folder : no_tags) no_tag_keys.insert(to_lower_ascii(folder));
+
+    const auto skip_folder = [&](const auto& name) {
+        return name.starts_with('.') || name.starts_with('$') || name == "node_modules" || excluded.contains(name);
+    };
+    const auto filter_prefix = norm_filter + "/";
+    const auto in_scope = [&](const ImageItem& im) {
+        return norm_filter.empty() || im.folder == norm_filter || im.folder.starts_with(filter_prefix);
+    };
 
     const auto effective_depth = depth > 0 ? depth : 6;
-    const auto root_modified = fs::last_write_time(paths_.source_root);
+    const auto root_modified = norm_filter.empty() ? fs::last_write_time(paths_.source_root) : fs::file_time_type{};
+    auto scan_root = paths_.source_root;
+    int folder_depth = 0;
+    bool scan_exists = true;
+    for (const auto& part : path_from_utf8(norm_filter)) {
+        scan_root /= part;
+        const auto type = fs::symlink_status(scan_root);
+        if (fs::is_symlink(type)) throw std::runtime_error("Invalid folder filter");
+        if (!fs::is_directory(type)) {
+            scan_exists = false;
+            break;
+        }
+        if (++folder_depth > effective_depth || skip_folder(to_lower_ascii(utf8_path(part)))) {
+            ++res.skipped_folders;
+            scan_exists = false;
+            break;
+        }
+    }
     std::vector<std::pair<std::string, std::string>> files;
-    for (auto it = fs::recursive_directory_iterator(paths_.source_root);
+    for (auto it = scan_exists ? fs::recursive_directory_iterator(scan_root) : fs::recursive_directory_iterator();
          it != fs::recursive_directory_iterator(); ++it) {
         const auto name = to_lower_ascii(utf8_path(it->path().filename()));
         const auto type = it->symlink_status();
@@ -1170,8 +1700,7 @@ ScanResult Store::reindex_body(bool force_full) {
             continue;
         }
         if (fs::is_directory(type)) {
-            if (it.depth() >= effective_depth || name.starts_with('.') || name.starts_with('$') ||
-                name == "node_modules" || excluded.contains(name)) {
+            if (folder_depth + it.depth() >= effective_depth || skip_folder(name)) {
                 it.disable_recursion_pending();
                 ++res.skipped_folders;
             }
@@ -1182,7 +1711,7 @@ ScanResult Store::reindex_body(bool force_full) {
         if (!img::is_supported_image_ext(relative)) continue;
         files.emplace_back(to_lower_ascii(relative), std::move(relative));
     }
-    if (files.empty() && !previous.empty() && !force_full)
+    if (norm_filter.empty() && files.empty() && !previous.empty() && !force_full)
         throw std::runtime_error("Empty gallery scan refused. Check the mount before forcing a full scan.");
     std::sort(files.begin(), files.end());
     scan_total_.store(static_cast<int>(files.size()));
@@ -1190,11 +1719,11 @@ ScanResult Store::reindex_body(bool force_full) {
     const auto observed = now_utc_iso();
     std::vector<ImageItem> next_images;
     next_images.reserve(files.size());
-    std::unordered_map<std::string, size_t> next_index;
-    next_index.reserve(files.size());
-    std::unordered_set<std::string> active_tags;
+    std::unordered_set<std::string> scanned_ids;
+    scanned_ids.reserve(files.size());
     int scanned_count = 0;
     for (const auto& [_, relative] : files) {
+        if (stop_requested_.load()) throw std::runtime_error("Scan cancelled during shutdown");
         scan_current_.store(++scanned_count);
         const auto path = paths_.source_root / path_from_utf8(relative);
         const auto size = static_cast<int64_t>(fs::file_size(path));
@@ -1214,7 +1743,7 @@ ScanResult Store::reindex_body(bool force_full) {
             source_aliases[old->path] = id;
             old_by_id.emplace(id, old);
         }
-        if (next_index.contains(id)) {
+        if (!scanned_ids.insert(id).second) {
             ++res.duplicates;
             continue;
         }
@@ -1225,6 +1754,7 @@ ScanResult Store::reindex_body(bool force_full) {
         if (!added) im = *same_content->second;
         else if (old) im = *old;
         else im.added_utc = observed;
+        const auto old_folder = im.folder;
 
         if (added || im.width <= 0 || im.height <= 0) {
             const auto info = img::probe_image(full);
@@ -1244,45 +1774,93 @@ ScanResult Store::reindex_body(bool force_full) {
         im.modified_utc = unchanged ? old->modified_utc : modified;
         im.observed_utc = observed;
 
-        if (added || slash != relative.find('/')) {
-            std::istringstream segments(im.folder);
-            std::string segment;
-            std::unordered_set<std::string> tags;
-            for (const auto& tag : im.tags) tags.insert(to_lower_ascii(tag));
-            while (std::getline(segments, segment, '/')) {
-                auto tag = normalize_folder_tag(segment);
-                if (!tag.empty() && tags.insert(to_lower_ascii(tag)).second) im.tags.push_back(std::move(tag));
-            }
-            std::sort(im.tags.begin(), im.tags.end(), [](const auto& a, const auto& b) {
-                return to_lower_ascii(a) < to_lower_ascii(b);
-            });
+        if (!added && old_folder != im.folder) {
+            sync_scan_folder_tags(im, no_tag_keys, core::folder_tags(old_folder));
+        } else if (added || slash != relative.find('/')) {
+            sync_scan_folder_tags(im, no_tag_keys);
         }
-        for (const auto& tag : im.tags) active_tags.insert(to_lower_ascii(tag));
-        next_index.emplace(im.id, next_images.size());
         next_images.push_back(std::move(im));
-        if (added) ++res.added;
     }
 
+    std::unique_lock lk(mtx_);
+    if (exclude_folders_ != excludes || max_depth_ != depth || no_tag_folders_ != no_tags ||
+        (norm_filter.empty() && fs::last_write_time(paths_.source_root) != root_modified)) {
+        throw std::runtime_error("Gallery changed during scan");
+    }
+
+    // 局部扫描沿用范围外的实时记录，内容重复时保留其原有路径。
+    std::vector<ImageItem> merged_images;
+    merged_images.reserve(next_images.size() + (norm_filter.empty() ? 0 : images_.size()));
+    std::unordered_map<std::string, size_t> next_index;
+    for (const auto& live : images_) {
+        if ((!in_scope(live) || (!old_by_id.contains(live.id) && !scanned_ids.contains(live.id))) &&
+            next_index.emplace(live.id, merged_images.size()).second) {
+            merged_images.push_back(live);
+        }
+    }
+    for (auto& im : next_images) {
+        const auto snapshot = old_by_id.find(im.id);
+        const auto* prev = snapshot == old_by_id.end() ? nullptr : snapshot->second;
+        const auto* live = find_image_locked(im.id);
+        if (!live && prev && prev->id != im.id) live = find_image_locked(prev->id);
+        if (prev && !live) continue;
+
+        const bool moved = live && prev && (live->path != prev->path || live->folder != prev->folder);
+        const auto [position, inserted] = next_index.emplace(im.id, merged_images.size());
+        if (!inserted) {
+            if (moved) merged_images[position->second].observed_utc = observed;
+            ++res.duplicates;
+            continue;
+        }
+        if (moved) {
+            auto id = std::move(im.id);
+            im = *live;
+            im.id = std::move(id);
+            im.observed_utc = observed;
+        } else if (live) {
+            if (!prev || live->tags != prev->tags) {
+                im.tags = live->tags;
+                if (prev && prev->folder != im.folder) {
+                    sync_scan_folder_tags(im, no_tag_keys, core::folder_tags(prev->folder));
+                }
+            }
+            if (!prev || live->visible != prev->visible) im.visible = live->visible;
+            if (!prev || live->source_url != prev->source_url) im.source_url = live->source_url;
+            if (!prev || live->autotag_checked_utc != prev->autotag_checked_utc) {
+                im.autotag_checked_utc = live->autotag_checked_utc;
+            }
+            if (!prev || live->pixiv_id != prev->pixiv_id) im.pixiv_id = live->pixiv_id;
+            if (!prev || live->danbooru_id != prev->danbooru_id) im.danbooru_id = live->danbooru_id;
+            if (!prev || live->artist != prev->artist) im.artist = live->artist;
+            if (!prev || live->extra_folders != prev->extra_folders) im.extra_folders = live->extra_folders;
+        }
+        if (!prev && !live) ++res.added;
+        merged_images.push_back(std::move(im));
+    }
+    std::sort(merged_images.begin(), merged_images.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
+    std::unordered_set<std::string> active_tags;
+    for (size_t i = 0; i < merged_images.size(); ++i) {
+        const auto& im = merged_images[i];
+        next_index.at(im.id) = i;
+        for (const auto& tag : im.tags) active_tags.insert(to_lower_ascii(tag));
+    }
+    auto extra_tags = extra_tags_;
     std::erase_if(extra_tags, [&](const auto& tag) { return !active_tags.insert(to_lower_ascii(tag)).second; });
     for (const auto& im : previous) {
-        if (!next_index.contains(im.id) && !aliases.contains(im.id)) ++res.removed;
+        if (in_scope(im) && !next_index.contains(im.id) && !aliases.contains(im.id)) ++res.removed;
     }
-    res.total = static_cast<int>(next_images.size());
+    res.total = static_cast<int>(merged_images.size());
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     res.finished_utc = now_utc_iso();
 
-    std::unique_lock lk(mtx_);
-    if (revision_ != revision || exclude_folders_ != excludes || max_depth_ != depth ||
-        fs::last_write_time(paths_.source_root) != root_modified) {
-        throw std::runtime_error("Gallery changed during scan");
-    }
-    const auto doc = build_library_doc(next_images, extra_tags, revision + 1, res.finished_utc, true,
+    const bool next_canonical = canonical || norm_filter.empty();
+    const auto doc = build_library_doc(merged_images, extra_tags, revision_ + 1, res.finished_utc, next_canonical,
                                        aliases, source_aliases);
     write_json_atomic(paths_.data_dir / "library.json", doc);
-    canonical_ids_ = true;
+    canonical_ids_ = next_canonical;
     image_id_aliases_ = std::move(aliases);
     source_path_aliases_ = std::move(source_aliases);
-    images_ = std::move(next_images);
+    images_ = std::move(merged_images);
     id_to_idx_ = std::move(next_index);
     if (!canonical) {
         apply_image_aliases_locked();
@@ -1402,9 +1980,9 @@ fs::path Store::pending_upload_path(const std::string& name) const {
     return paths_.data_dir / "review-uploads" / file;
 }
 
-bool Store::image_allowed_by_rating_locked(const ImageItem& it,
-                                           bool unrestricted,
-                                           const std::unordered_set<std::string>& allowed) const {
+bool image_allowed_by_rating(const ImageItem& it,
+                             bool unrestricted,
+                             const std::unordered_set<std::string>& allowed) {
     if (unrestricted) return true;
     const bool allow_all = allowed.count("all_ages") > 0;
     const bool allow_r18 = allowed.count("r18") > 0;
@@ -1453,7 +2031,7 @@ bool Store::user_liked_locked(const UserAccount* user, const std::string& image_
 }
 
 json Store::image_to_card_locked(const ImageItem& it, const UserAccount* user) const {
-    return {
+    json card = {
         {"id", it.id},
         {"name", it.file_name()},
         {"folder", it.folder},
@@ -1471,14 +2049,42 @@ json Store::image_to_card_locked(const ImageItem& it, const UserAccount* user) c
         {"likes", image_likes_locked(it.id)},
         {"liked", user_liked_locked(user, it.id)},
     };
+    if (!it.extra_folders.empty()) card["extraFolders"] = it.extra_folders;
+    if (!it.autotag_checked_utc.empty()) card["autotagCheckedUtc"] = it.autotag_checked_utc;
+    add_image_source_fields(card, it);
+    return card;
 }
 
-static bool matches_folder(const std::string& img_folder, const std::string& filter_folder) {
+static bool matches_folder_any(const ImageItem& im, const std::string& filter_folder) {
     if (filter_folder.empty()) return true;
-    if (img_folder == filter_folder) return true;
-    return img_folder.size() > filter_folder.size() &&
-           img_folder.compare(0, filter_folder.size(), filter_folder) == 0 &&
-           img_folder[filter_folder.size()] == '/';
+    const auto matches = [&](const std::string& folder) {
+        return folder == filter_folder ||
+               (folder.size() > filter_folder.size() && folder.starts_with(filter_folder) &&
+                folder[filter_folder.size()] == '/');
+    };
+    return matches(im.folder) || std::any_of(im.extra_folders.begin(), im.extra_folders.end(), matches);
+}
+
+bool Store::is_series_folder_locked(const std::string& folder) const {
+    if (series_folders_.empty()) return false;
+    const auto key = to_lower_ascii(folder);
+    return std::any_of(series_folders_.begin(), series_folders_.end(), [&](const auto& series) {
+        const auto prefix = to_lower_ascii(series);
+        return key == prefix ||
+               (key.size() > prefix.size() && key.starts_with(prefix) && key[prefix.size()] == '/');
+    });
+}
+
+static bool image_is_untagged(const ImageItem& im) {
+    std::unordered_set<std::string> folder_keys;
+    for (const auto& tag : core::folder_tags(im.folder)) folder_keys.insert(to_lower_ascii(tag));
+    return std::all_of(im.tags.begin(), im.tags.end(), [&](const auto& tag) {
+        return folder_keys.contains(to_lower_ascii(tag)) || core::is_display_category_tag(tag);
+    });
+}
+
+bool Store::image_is_untagged_locked(const ImageItem& im) const {
+    return image_is_untagged(im);
 }
 
 using TagVocabIndex = std::unordered_multimap<std::string, const TagVocabEntry*>;
@@ -1486,7 +2092,23 @@ using TagVocabIndex = std::unordered_multimap<std::string, const TagVocabEntry*>
 static bool matches_query_with_vocab(const ImageItem& it, const QueryParams& qp,
                                      const TagVocabIndex& vocab) {
     if (!qp.include_hidden && !it.visible) return false;
-    if (!matches_folder(it.folder, qp.folder)) return false;
+    if (qp.visibility_filter == "hidden" && it.visible) return false;
+    if (qp.visibility_filter == "public" && !it.visible) return false;
+    if (!matches_folder_any(it, qp.folder)) return false;
+    if (qp.no_source && (!it.source_url.empty() || !it.pixiv_id.empty() || !it.danbooru_id.empty())) return false;
+    if (qp.only_untagged && !image_is_untagged(it)) return false;
+    if (!qp.orientation.empty()) {
+        if (it.width <= 0 || it.height <= 0) return false;
+        constexpr double landscape_min = 1.05;
+        constexpr double portrait_max = 1.0 / landscape_min;
+        const double ratio = static_cast<double>(it.width) / it.height;
+        if (qp.orientation == "landscape" && ratio <= landscape_min) return false;
+        if (qp.orientation == "portrait" && ratio >= portrait_max) return false;
+        if (qp.orientation == "square" && (ratio < portrait_max || ratio > landscape_min)) return false;
+    }
+    const int long_edge = std::max(it.width, it.height);
+    if (qp.min_res == "2k" && long_edge < 2048) return false;
+    if (qp.min_res == "4k" && long_edge < 3840) return false;
 
     auto has_tag = [&](const std::string& needle) {
         std::string nl = to_lower_ascii(needle);
@@ -1495,8 +2117,18 @@ static bool matches_query_with_vocab(const ImageItem& it, const QueryParams& qp,
         }
         return false;
     };
-    for (const auto& inc : qp.include_tags) {
-        if (!inc.empty() && !has_tag(inc)) return false;
+    if (qp.rating_scope == "all_ages" && std::any_of(it.tags.begin(), it.tags.end(), is_display_category_tag)) return false;
+    if (qp.rating_scope == "R18" && !has_tag("R18")) return false;
+    if (qp.rating_scope == "AI" && !has_tag("AI")) return false;
+    if (qp.rating_scope == "Coser" && !has_tag("Coser") && !has_tag("cos")) return false;
+    if (qp.tag_mode == "or" && !qp.include_tags.empty()) {
+        if (std::none_of(qp.include_tags.begin(), qp.include_tags.end(), [&](const auto& tag) {
+            return !tag.empty() && has_tag(tag);
+        })) return false;
+    } else {
+        for (const auto& inc : qp.include_tags) {
+            if (!inc.empty() && !has_tag(inc)) return false;
+        }
     }
     for (const auto& exc : qp.exclude_tags) {
         if (!exc.empty() && has_tag(exc)) return false;
@@ -1543,13 +2175,23 @@ bool matches_query(const ImageItem& it, const QueryParams& qp) {
     return matches_query_with_vocab(it, qp, {});
 }
 
-json Store::query_images(const QueryParams& qp, const std::string& user_id) {
-    std::shared_lock lk(mtx_);
-    const UserAccount* user = nullptr;
-    if (!user_id.empty()) {
-        for (const auto& u : users_) {
-            if (u.id == user_id) { user = &u; break; }
-        }
+const UserAccount* Store::find_user_locked(std::string_view user_id) const {
+    if (user_id.empty()) return nullptr;
+    const auto user = std::find_if(users_.begin(), users_.end(), [&](const auto& account) {
+        return account.id == user_id;
+    });
+    return user == users_.end() ? nullptr : &*user;
+}
+
+UserAccount* Store::find_user_locked(std::string_view user_id) {
+    return const_cast<UserAccount*>(static_cast<const Store*>(this)->find_user_locked(user_id));
+}
+
+std::vector<const ImageItem*> Store::matching_images_locked(const QueryParams& qp, const UserAccount* user) const {
+    std::unordered_set<std::string_view> liked_ids;
+    if (qp.liked_only) {
+        if (!user || user->liked_ids.empty()) return {};
+        liked_ids.insert(user->liked_ids.begin(), user->liked_ids.end());
     }
 
     TagVocabIndex vocab;
@@ -1563,9 +2205,49 @@ json Store::query_images(const QueryParams& qp, const std::string& user_id) {
     std::vector<const ImageItem*> matched;
     matched.reserve(images_.size());
     for (const auto& im : images_) {
-        if (!image_allowed_by_rating_locked(im, qp.unrestricted_rating, qp.allowed_ratings)) continue;
+        if (qp.liked_only && !liked_ids.contains(im.id)) continue;
+        if (qp.exclude_series && is_series_folder_locked(im.folder)) continue;
+        if (!image_allowed_by_rating(im, qp.unrestricted_rating, qp.allowed_ratings)) continue;
         if (!matches_query_with_vocab(im, qp, vocab)) continue;
         matched.push_back(&im);
+    }
+    return matched;
+}
+
+std::vector<std::string> Store::matching_image_ids_locked(const QueryParams& qp) const {
+    const auto matched = matching_images_locked(qp);
+    std::vector<std::string> ids;
+    ids.reserve(matched.size());
+    for (const auto* im : matched) ids.push_back(im->id);
+    return ids;
+}
+
+json Store::query_images(const QueryParams& qp, const std::string& user_id) {
+    std::shared_lock lk(mtx_);
+    const auto* user = find_user_locked(user_id);
+    auto matched = matching_images_locked(qp, user);
+
+    const auto natural_order = [](const ImageItem* a, const ImageItem* b) {
+        const auto name_a = a->file_name();
+        const auto name_b = b->file_name();
+        return name_a == name_b ? a->id < b->id : natural_less(name_a, name_b);
+    };
+    struct SeriesGroup {
+        const ImageItem* cover;
+        size_t count;
+    };
+    std::unordered_map<std::string_view, SeriesGroup> series;
+    if (qp.collapse_series) {
+        for (const auto* im : matched) {
+            if (!is_series_folder_locked(im->folder)) continue;
+            auto& group = series.try_emplace(im->folder, SeriesGroup{im, 0}).first->second;
+            ++group.count;
+            if (natural_order(im, group.cover)) group.cover = im;
+        }
+        std::erase_if(matched, [&](const auto* im) {
+            const auto group = series.find(im->folder);
+            return group != series.end() && group->second.cover != im;
+        });
     }
 
     if (qp.sort == "random") {
@@ -1583,6 +2265,20 @@ json Store::query_images(const QueryParams& qp, const std::string& user_id) {
         std::sort(matched.begin(), matched.end(), [](const ImageItem* a, const ImageItem* b) {
             return a->file_name() < b->file_name();
         });
+    } else if (qp.sort == "natural") {
+        std::sort(matched.begin(), matched.end(), natural_order);
+    } else if (qp.sort == "likes") {
+        std::sort(matched.begin(), matched.end(), [&](const ImageItem* a, const ImageItem* b) {
+            const int likes_a = image_likes_locked(a->id);
+            const int likes_b = image_likes_locked(b->id);
+            if (likes_a != likes_b) return likes_a > likes_b;
+            return a->modified_utc > b->modified_utc;
+        });
+    } else if (qp.sort == "added") {
+        std::sort(matched.begin(), matched.end(), [](const ImageItem* a, const ImageItem* b) {
+            if (a->added_utc != b->added_utc) return a->added_utc > b->added_utc;
+            return a->modified_utc > b->modified_utc;
+        });
     } else if (qp.sort == "size") {
         std::sort(matched.begin(), matched.end(), [](const ImageItem* a, const ImageItem* b) {
             return a->size > b->size;
@@ -1595,6 +2291,11 @@ json Store::query_images(const QueryParams& qp, const std::string& user_id) {
         std::sort(matched.begin(), matched.end(), [](const ImageItem* a, const ImageItem* b) {
             if (a->folder != b->folder) return a->folder < b->folder;
             return a->file_name() < b->file_name();
+        });
+    } else if (qp.sort == "fewest_tags") {
+        std::sort(matched.begin(), matched.end(), [](const ImageItem* a, const ImageItem* b) {
+            if (a->tags.size() != b->tags.size()) return a->tags.size() < b->tags.size();
+            return a->modified_utc > b->modified_utc;
         });
     } else {
         std::sort(matched.begin(), matched.end(), [](const ImageItem* a, const ImageItem* b) {
@@ -1611,7 +2312,13 @@ json Store::query_images(const QueryParams& qp, const std::string& user_id) {
 
     json items = json::array();
     for (size_t i = start; i < end; ++i) {
-        items.push_back(image_to_card_locked(*matched[i], user));
+        const auto& im = *matched[i];
+        auto card = image_to_card_locked(im, user);
+        if (const auto group = series.find(im.folder); group != series.end()) {
+            card["seriesFolder"] = im.folder;
+            card["seriesCount"] = group->second.count;
+        }
+        items.push_back(std::move(card));
     }
 
     return {
@@ -1656,7 +2363,7 @@ json Store::tag_vocab_locked(bool admin) const {
     for (const auto& entry : tag_vocab_) counts[to_lower_ascii(entry.key)].vocab = &entry;
 
     for (const auto& [_, tag] : counts) {
-        json entry = tag.vocab ? *tag.vocab : TagVocabEntry{tag.name, {}, {}, {}, {}};
+        json entry = tag.vocab ? *tag.vocab : TagVocabEntry{tag.name, {}, {}, {}, {}, {}};
         entry["count"] = tag.count;
         entry["inVocab"] = tag.vocab != nullptr;
         entries.push_back(std::move(entry));
@@ -1664,42 +2371,27 @@ json Store::tag_vocab_locked(bool admin) const {
     return {{"entries", std::move(entries)}};
 }
 
-json Store::list_tags_locked(bool include_hidden, bool unrestricted,
-                             const std::unordered_set<std::string>& allowed,
-                             const std::string& q_filter, bool include_extra, size_t max_items) const {
-    std::unordered_map<std::string, std::pair<std::string, int>> counts;
-    for (const auto& im : images_) {
-        if (!include_hidden && !im.visible) continue;
-        if (!image_allowed_by_rating_locked(im, unrestricted, allowed)) continue;
-        for (const auto& t : im.tags) {
-            auto key = to_lower_ascii(t);
-            auto it = counts.find(key);
-            if (it == counts.end()) counts.emplace(std::move(key), std::make_pair(t, 1));
-            else ++it->second.second;
-        }
-    }
-    if (include_extra) {
-        for (const auto& t : extra_tags_) {
-            auto key = to_lower_ascii(t);
-            if (!counts.contains(key)) counts.emplace(std::move(key), std::make_pair(t, 0));
-        }
-    }
-    std::string ql = to_lower_ascii(q_filter);
-    std::vector<std::pair<std::string, int>> vec;
-    vec.reserve(counts.size());
-    for (const auto& [_, entry] : counts) vec.push_back(entry);
-    std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
-        return to_lower_ascii(a.first) < to_lower_ascii(b.first);
-    });
+using TagCounts = std::map<std::string, std::pair<std::string, size_t>>;
+
+static json serialize_tag_counts(const TagCounts& counts, const std::vector<TagVocabEntry>& vocab,
+                                 const std::string& q_filter, size_t max_items) {
+    const auto ql = to_lower_ascii(q_filter);
     std::unordered_map<std::string, const TagVocabEntry*> vocab_by_key;
-    for (const auto& entry : tag_vocab_) vocab_by_key.emplace(to_lower_ascii(entry.key), &entry);
+    for (const auto& entry : vocab) vocab_by_key.emplace(to_lower_ascii(entry.key), &entry);
 
     json out = json::array();
-    for (const auto& [name, count] : vec) {
-        const auto key = to_lower_ascii(name);
-        if (!ql.empty() && key.find(ql) == std::string::npos) continue;
+    for (const auto& [key, tag] : counts) {
+        const auto& [name, count] = tag;
+        const auto it = vocab_by_key.find(key);
+        if (!ql.empty() && key.find(ql) == std::string::npos) {
+            if (it == vocab_by_key.end()) continue;
+            const auto& entry = *it->second;
+            const auto matches = [&](const auto& text) { return to_lower_ascii(text).find(ql) != std::string::npos; };
+            if (!matches(entry.zh) && !matches(entry.en) &&
+                std::none_of(entry.aliases.begin(), entry.aliases.end(), matches)) continue;
+        }
         json entry = {{"name", name}, {"count", count}};
-        if (auto it = vocab_by_key.find(key); it != vocab_by_key.end()) {
+        if (it != vocab_by_key.end()) {
             entry["zh"] = it->second->zh;
             entry["en"] = it->second->en;
             entry["category"] = it->second->category;
@@ -1710,18 +2402,53 @@ json Store::list_tags_locked(bool include_hidden, bool unrestricted,
     return out;
 }
 
+json Store::list_tags_locked(bool include_hidden, bool unrestricted,
+                             const std::unordered_set<std::string>& allowed,
+                             const std::string& q_filter, bool include_extra, size_t max_items) const {
+    TagCounts counts;
+    for (const auto& im : images_) {
+        if (!include_hidden && !im.visible) continue;
+        if (!image_allowed_by_rating(im, unrestricted, allowed)) continue;
+        for (const auto& tag : im.tags) {
+            ++counts.try_emplace(to_lower_ascii(tag), tag, 0).first->second.second;
+        }
+    }
+    if (include_extra) {
+        for (const auto& tag : extra_tags_) counts.try_emplace(to_lower_ascii(tag), tag, 0);
+    }
+    return serialize_tag_counts(counts, tag_vocab_, q_filter, max_items);
+}
+
+json Store::list_tags_for_query(const QueryParams& qp, const std::string& user_id,
+                                const std::string& q_filter, size_t max_items) const {
+    std::shared_lock lk(mtx_);
+    TagCounts counts;
+    for (const auto* im : matching_images_locked(qp, find_user_locked(user_id))) {
+        for (const auto& tag : im->tags) {
+            ++counts.try_emplace(to_lower_ascii(tag), tag, 0).first->second.second;
+        }
+    }
+    return serialize_tag_counts(counts, tag_vocab_, q_filter, max_items);
+}
+
 json Store::list_folders(bool include_hidden, bool unrestricted,
                          const std::unordered_set<std::string>& allowed) {
     std::shared_lock lk(mtx_);
     std::unordered_map<std::string, int> counts;
     for (const auto& im : images_) {
         if (!include_hidden && !im.visible) continue;
-        if (!image_allowed_by_rating_locked(im, unrestricted, allowed)) continue;
-        if (im.folder.empty()) continue;
-        ++counts[im.folder];
-        for (auto slash = im.folder.find('/'); slash != std::string::npos; slash = im.folder.find('/', slash + 1)) {
-            ++counts[im.folder.substr(0, slash)];
-        }
+        if (!image_allowed_by_rating(im, unrestricted, allowed)) continue;
+        std::unordered_set<std::string> folders;
+        const auto collect = [&](const std::string& folder) {
+            if (folder.empty()) return;
+            folders.insert(folder);
+            for (auto slash = folder.find('/'); slash != std::string::npos; slash = folder.find('/', slash + 1)) {
+                folders.insert(folder.substr(0, slash));
+            }
+        };
+        collect(im.folder);
+        for (const auto& folder : im.extra_folders) collect(folder);
+        for (const auto& folder : folders) ++counts[folder];
     }
     std::vector<std::pair<std::string, int>> vec(counts.begin(), counts.end());
     std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
@@ -1729,7 +2456,9 @@ json Store::list_folders(bool include_hidden, bool unrestricted,
     });
     json out = json::array();
     for (const auto& [name, count] : vec) {
-        out.push_back({{"name", name}, {"count", count}});
+        json entry = {{"name", name}, {"count", count}};
+        if (is_series_folder_locked(name)) entry["isSeries"] = true;
+        out.push_back(std::move(entry));
     }
     return out;
 }
@@ -1751,7 +2480,7 @@ const ImageItem* Store::find_image_locked(const std::string& id) const {
 }
 
 std::pair<bool, std::string> Store::add_extra_tag(const std::string& raw_name) {
-    const auto name = normalize_folder_tag(raw_name);
+    const auto name = normalize_tag(raw_name);
     if (name.empty()) return {false, ""};
     const auto low = to_lower_ascii(name);
     std::unique_lock lk(mtx_);
@@ -1770,7 +2499,7 @@ std::pair<bool, std::string> Store::add_extra_tag(const std::string& raw_name) {
 }
 
 int Store::delete_tag(const std::string& raw_name) {
-    const auto name = normalize_folder_tag(raw_name);
+    const auto name = normalize_tag(raw_name);
     if (name.empty()) return 0;
     const auto low = to_lower_ascii(name);
     std::unique_lock lk(mtx_);
@@ -1804,7 +2533,7 @@ json Store::ensure_invite_code() {
     std::unique_lock lk(mtx_);
     std::string today = today_local_date();
     if (invite_day_ != today || invite_code_.empty()) {
-        // 与主分支 InviteCode.cs 保持一致：8 位无易混字符，按本地日历日轮换。
+        // 8 位无易混字符，按本地日历日轮换。
         static constexpr char kInviteAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         std::string seed = crypto::random_hex(16);
         std::string code;

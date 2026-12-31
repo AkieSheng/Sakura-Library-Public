@@ -14,7 +14,81 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
+
+namespace {
+
+// 仅在进程入口持有 data/.server.lock，不放入 Store::init()，以便 store-compat 离线测试重叠构造多个 Store 实例。
+class DataDirLock {
+public:
+    bool acquire(const fs::path& data_dir) {
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+        if (ec) return false;
+        const fs::path lock_path = data_dir / ".server.lock";
+#ifdef _WIN32
+        handle_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        const std::string pid = std::to_string(GetCurrentProcessId()) + "\n";
+        DWORD written = 0;
+        SetFilePointer(handle_, 0, nullptr, FILE_BEGIN);
+        SetEndOfFile(handle_);
+        WriteFile(handle_, pid.data(), static_cast<DWORD>(pid.size()), &written, nullptr);
+        return true;
+#else
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0) return false;
+        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        const std::string pid = std::to_string(::getpid()) + "\n";
+        if (::ftruncate(fd_, 0) == 0) {
+            const auto ignored = ::write(fd_, pid.data(), pid.size());
+            (void)ignored;
+        }
+        return true;
+#endif
+    }
+
+    ~DataDirLock() {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+    DataDirLock() = default;
+    DataDirLock(const DataDirLock&) = delete;
+    DataDirLock& operator=(const DataDirLock&) = delete;
+
+private:
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+} // namespace
 
 static sakura::http::Server* g_server = nullptr;
 
@@ -30,8 +104,8 @@ static std::string env_or(const char* name, const std::string& def) {
 int main(int argc, char** argv) try {
     std::string host = env_or("SAKURA_HOST", "127.0.0.1");
     int port = std::stoi(env_or("SAKURA_PORT", "8391"));
-    fs::path root = env_or("SAKURA_ROOT", "/srv/sakura");
-    fs::path web_root = env_or("SAKURA_WEB_ROOT", "");
+    fs::path root = sakura::path_from_utf8(env_or("SAKURA_ROOT", "/srv/sakura"));
+    fs::path web_root = sakura::path_from_utf8(env_or("SAKURA_WEB_ROOT", ""));
     bool geo_block = env_or("SAKURA_GEO_BLOCK", "1") != "0";
     bool require_cf = env_or("SAKURA_REQUIRE_CF", "0") == "1";
 
@@ -56,8 +130,8 @@ int main(int argc, char** argv) try {
         else if (k == "--opt-limit") opt_limit = std::max(0, std::stoi(v));
         else if (k == "--host") host = v;
         else if (k == "--port") port = std::stoi(v);
-        else if (k == "--root") root = v;
-        else if (k == "--web-root") web_root = v;
+        else if (k == "--root") root = sakura::path_from_utf8(v);
+        else if (k == "--web-root") web_root = sakura::path_from_utf8(v);
     }
 
     if (web_root.empty()) web_root = root / "dist" / "wwwroot";
@@ -160,6 +234,11 @@ int main(int argc, char** argv) try {
                   << " after_mb=" << (total_after / 1048576.0)
                   << " saving_pct=" << std::setprecision(1) << pct << "%\n" << std::flush;
         if (!dry_run && !staged && optimized > 0) {
+            DataDirLock data_lock;
+            if (!data_lock.acquire(paths.data_dir)) {
+                std::cerr << "[sakura] 无法获取数据目录独占锁 data/.server.lock，可能已有另一个实例正在运行\n";
+                return 1;
+            }
             sakura::core::Store store(paths);
             store.init();
             auto scan = store.reindex(true);
@@ -205,6 +284,12 @@ int main(int argc, char** argv) try {
         return 0;
     }
 
+    DataDirLock data_lock;
+    if (!data_lock.acquire(paths.data_dir)) {
+        std::cerr << "[sakura] 无法获取数据目录独占锁 data/.server.lock，可能已有另一个实例正在运行\n";
+        return 1;
+    }
+
     sakura::core::Store store(paths);
     store.init();
     auto scan = store.reindex(index_only);
@@ -220,6 +305,9 @@ int main(int argc, char** argv) try {
     });
 
     g_server = &server;
+    const struct ResetServer {
+        ~ResetServer() { g_server = nullptr; }
+    } reset_server;
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 #ifndef _WIN32

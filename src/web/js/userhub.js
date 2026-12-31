@@ -5,7 +5,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
   const EMAIL_BIND_STORE_KEY = 'sakura_email_bind_flow_v1';
   const emailBindFlow = {
     challengeId: '', email: '', code: '', verifyAddress: '', mailtoUrl: '',
@@ -358,7 +358,7 @@
       if (okKey) good.dataset.i18n = okKey;
       else delete good.dataset.i18n;
     }
-    if (error && window.UI && UI.toast) UI.toast(error, 'err');
+    if (error) UI.toast(error, 'err');
   }
 
   function updateBioCounter() {

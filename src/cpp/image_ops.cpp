@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <csetjmp>
 #include <cstdio>
@@ -150,6 +151,7 @@ static bool probe_png(const std::string& path, ImageInfo& info) {
     ifs.read(reinterpret_cast<char*>(hdr), 24);
     if (ifs.gcount() < 24) return false;
     if (png_sig_cmp(hdr, 0, 8) != 0) return false;
+    if (read32(hdr + 8, true) != 13 || std::memcmp(hdr + 12, "IHDR", 4) != 0) return false;
     info.width = static_cast<int>(read32(hdr + 16, true));
     info.height = static_cast<int>(read32(hdr + 20, true));
     info.valid = (info.width > 0 && info.height > 0);
@@ -257,14 +259,19 @@ ImageInfo probe_image(const std::string& path) {
 struct RgbImage {
     int w = 0;
     int h = 0;
-    std::vector<uint8_t> rgb; // 3 bytes per pixel
+    std::vector<uint8_t> rgb;  // 每像素 3 字节
     int orientation = 1;
 };
 
+static constexpr int kMaxImageDimension = 20000;
+
 static bool valid_canvas(int width, int height) {
-    return width > 0 && height > 0 && static_cast<uint64_t>(width) * height <= 100'000'000;
+    return width > 0 && height > 0 &&
+           width <= kMaxImageDimension && height <= kMaxImageDimension &&
+           static_cast<uint64_t>(width) * height <= 100'000'000;
 }
 
+// 约束：setjmp/longjmp 会绕过 C++ 栈展开，本函数内不得持有需析构的局部非平凡对象；RAII 资源须由外层管理。
 static bool decode_jpeg_rgb_raw(FILE* fp, jpeg_decompress_struct& cinfo, JpegErrMgr& jerr,
                                 RgbImage& out, int target_w) {
     cinfo.err = jpeg_std_error(&jerr.pub);
@@ -317,8 +324,15 @@ struct PngReadState {
     }
 };
 
+// 约束：setjmp/longjmp 会绕过 C++ 栈展开，本函数内不得持有需析构的局部非平凡对象；PngReadState 须留在外层。
 static bool read_png_info_raw(FILE* fp, png_structp png, png_infop info, int& w, int& h) {
     if (setjmp(png_jmpbuf(png))) return false;
+#ifdef PNG_SET_USER_LIMITS_SUPPORTED
+    png_set_user_limits(png, static_cast<png_uint_32>(kMaxImageDimension),
+                        static_cast<png_uint_32>(kMaxImageDimension));
+    png_set_chunk_cache_max(png, 128);
+    png_set_chunk_malloc_max(png, 8 * 1024 * 1024);
+#endif
     png_init_io(png, fp);
     png_set_sig_bytes(png, 8);
     png_read_info(png, info);
@@ -336,11 +350,11 @@ static bool read_png_info_raw(FILE* fp, png_structp png, png_infop info, int& w,
     png_color_16 bg{};
     bg.red = bg.green = bg.blue = 255;
     png_set_background(png, &bg, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
-    png_set_strip_alpha(png);
     png_read_update_info(png, info);
     return true;
 }
 
+// 约束：setjmp/longjmp 会绕过 C++ 栈展开，本函数内不得持有需析构的局部非平凡对象；像素与行指针缓冲须由外层持有。
 static bool read_png_rows_raw(png_structp png, png_bytep* rows) {
     if (setjmp(png_jmpbuf(png))) return false;
     png_read_image(png, rows);
@@ -359,6 +373,7 @@ static bool decode_png_rgb(const std::string& path, RgbImage& out) {
 
     const int w = out.w;
     const int h = out.h;
+    if (png_get_rowbytes(state.png, state.info) != static_cast<size_t>(w) * 3) return false;
     out.rgb.resize(static_cast<size_t>(w) * h * 3);
     std::vector<png_bytep> rows(static_cast<size_t>(h));
     for (int y = 0; y < h; ++y) rows[static_cast<size_t>(y)] = out.rgb.data() + static_cast<size_t>(y) * w * 3;
@@ -372,7 +387,7 @@ static bool decode_webp_rgb(const std::string& path, RgbImage& out, int target_w
     if (sz <= 0 || sz > 128 * 1024 * 1024) return false;
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     ifs.seekg(0);
-    ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz) || ifs.gcount() != sz) return false;
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return false;
     if (WebPGetFeatures(buf.data(), buf.size(), &config.input) != VP8_STATUS_OK) return false;
@@ -419,12 +434,20 @@ static bool decode_bmp_rgb(const std::string& path, RgbImage& out) {
         input.read(reinterpret_cast<char*>(palette.data()), static_cast<std::streamsize>(palette.size()));
     }
     if (!input) return false;
+    const uint64_t stride64 = ((static_cast<uint64_t>(bmp.width) * bmp.bits + 31) / 32) * 4;
+    input.seekg(0, std::ios::end);
+    const auto file_bytes = input.tellg();
+    if (file_bytes <= 0 ||
+        static_cast<uint64_t>(bmp.pixels_offset) + stride64 * static_cast<uint64_t>(bmp.height) >
+            static_cast<uint64_t>(file_bytes)) {
+        return false;
+    }
     input.seekg(bmp.pixels_offset);
 
     out.w = bmp.width;
     out.h = bmp.height;
     out.rgb.resize(static_cast<size_t>(bmp.width) * bmp.height * 3);
-    const size_t stride = ((static_cast<size_t>(bmp.width) * bmp.bits + 31) / 32) * 4;
+    const size_t stride = static_cast<size_t>(stride64);
     std::vector<uint8_t> row(stride);
     for (int y = 0; y < bmp.height; ++y) {
         if (!input.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(stride))) return false;
@@ -670,7 +693,7 @@ static bool write_jpeg_raw(jpeg_compress_struct& cinfo, FILE* fp, const uint8_t*
     jerr.pub.error_exit = jpeg_err_exit;
     volatile bool mem_dest_ready = false;
     if (setjmp(jerr.setjmp_buffer)) {
-        // libjpeg updates the output pointer after buffer growth only when the destination is terminated.
+        // libjpeg 仅在终止输出目标时才回写扩容后的缓冲区指针。
         if (mem_dest_ready) cinfo.dest->term_destination(&cinfo);
         jpeg_destroy_compress(&cinfo);
         return false;
@@ -798,21 +821,50 @@ bool encode_jpeg_rgb_memory(const uint8_t* rgb, int width, int height, int quali
     return true;
 }
 
-static bool prepare_thumbnail_rgb(const std::string& src_path, int max_width, bool blur, RgbImage& img) {
+static bool decode_image_rgb(const std::string& src_path, int target_w, RgbImage& img) {
     std::ifstream input(path_from_utf8(src_path), std::ios::binary);
     uint8_t sig[12];
     if (!input.read(reinterpret_cast<char*>(sig), sizeof(sig))) return false;
     input.close();
 
     bool ok = false;
-    if (sig[0] == 0xff && sig[1] == 0xd8) ok = decode_jpeg_rgb(src_path, img, max_width);
+    if (sig[0] == 0xff && sig[1] == 0xd8) ok = decode_jpeg_rgb(src_path, img, target_w);
     else if (png_sig_cmp(sig, 0, 8) == 0) ok = decode_png_rgb(src_path, img);
     else if (std::memcmp(sig, "GIF8", 4) == 0) ok = decode_gif_rgb(src_path, img);
     else if (sig[0] == 'B' && sig[1] == 'M') ok = decode_bmp_rgb(src_path, img);
     else if (std::memcmp(sig, "RIFF", 4) == 0 && std::memcmp(sig + 8, "WEBP", 4) == 0)
-        ok = decode_webp_rgb(src_path, img, max_width);
-    if (!ok || img.w <= 0 || img.h <= 0) return false;
+        ok = decode_webp_rgb(src_path, img, target_w);
+    return ok && img.w > 0 && img.h > 0;
+}
 
+bool compute_dhash64(const std::string& src_path, uint64_t& out_hash) {
+    RgbImage img;
+    if (!decode_image_rgb(src_path, 64, img)) return false;
+    if (img.orientation != 1) img = orient_rgb(img);
+    img = resize_rgb_smart(img, 9, 8);
+
+    const auto luma = [](const uint8_t* pixel) {
+        return 299 * pixel[0] + 587 * pixel[1] + 114 * pixel[2];
+    };
+    out_hash = 0;
+    for (int y = 0; y < 8; ++y) {
+        const auto* row = img.rgb.data() + y * img.w * 3;
+        for (int x = 0; x < 8; ++x) {
+            const auto* pixel = row + x * 3;
+            if (luma(pixel) > luma(pixel + 3)) {
+                out_hash |= uint64_t{1} << (y * 8 + x);
+            }
+        }
+    }
+    return true;
+}
+
+int hamming_distance64(uint64_t a, uint64_t b) {
+    return static_cast<int>(std::popcount(a ^ b));
+}
+
+static bool prepare_thumbnail_rgb(const std::string& src_path, int max_width, bool blur, RgbImage& img) {
+    if (!decode_image_rgb(src_path, max_width, img)) return false;
     if (img.orientation != 1) img = orient_rgb(img);
     if (max_width > 0 && img.w > max_width) {
         int dst_w = max_width;
@@ -916,7 +968,17 @@ StorageOptimizeResult optimize_storage_image(const std::string& src_path,
         if (!dry_run && fs::exists(target_p, ec) && target_p != src_p) return res;
     }
     if (staged_out && !dry_run) fs::create_directories(target_p.parent_path(), ec);
-    const auto probe_p = make_unique_tmp_path(target_p);
+    fs::path probe_p;
+    if (dry_run) {
+        static std::atomic<uint64_t> dry_seq{0};
+        std::error_code tmp_ec;
+        auto tmp_dir = fs::temp_directory_path(tmp_ec);
+        if (!tmp_ec) {
+            probe_p = tmp_dir / ("sakura-opt-dry-" + std::to_string(dry_seq.fetch_add(1, std::memory_order_relaxed)) +
+                                 (out_webp ? ".webp" : ".jpg"));
+        }
+    }
+    if (probe_p.empty()) probe_p = make_unique_tmp_path(target_p);
     const auto probe_path = utf8_path(probe_p);
     const bool encoded = out_webp
         ? encode_webp_rgb(img, probe_path, q, true)

@@ -11,14 +11,18 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace sakura::core {
 
 using json = nlohmann::json;
+
+void write_file_atomic(const std::filesystem::path& p, std::string_view data, bool owner_only = false);
 
 struct Paths {
     std::filesystem::path root;
@@ -33,8 +37,8 @@ struct Paths {
 
 struct ImageItem {
     std::string id;
-    std::string path;   // relative to source_root, '/' separated
-    std::string folder; // relative folder path or top folder
+    std::string path;    // 相对 source_root，使用 '/' 分隔
+    std::string folder;  // 相对目录路径或顶层目录
     std::vector<std::string> tags;
     int64_t size = 0;
     int width = 0;
@@ -44,6 +48,9 @@ struct ImageItem {
     std::string added_utc;
     std::string modified_utc;
     std::string observed_utc;
+    std::string source_url, pixiv_id, danbooru_id, artist;
+    std::vector<std::string> extra_folders;
+    std::string autotag_checked_utc;
 
     std::string file_name() const {
         auto pos = path.rfind('/');
@@ -60,8 +67,8 @@ struct SiteSettings {
     std::string site_name = "桜色図書館";
     std::string site_name_en = "Sakura Library";
     std::string tagline = "随机邂逅一张画 ✿";
-    std::string announcement = "欢迎来到桜色図書館喵 ~ ♪\n访客仅公开随机图库和排行\n登录后解锁下载与收藏等更多功能 ！\n想查看限制级内容 ？！点击「联系我们」加群领取邀请码解锁哦\n请慢慢享用本馆喵 ~\n问题反馈：3318135348@qq.com / shengakie@gmail.com";
-    std::string contact = "Wechat: Violetdesu\nQQ: 3318135348\nEmail: shengakie@gmail.com";
+    std::string announcement = "欢迎来到桜色図書館喵 ~ ♪\n访客仅公开随机图库和排行\n登录后解锁下载与收藏等更多功能 ！\n想查看限制级内容 ？！点击「联系我们」加群领取邀请码解锁哦\n请慢慢享用本馆喵 ~\n问题反馈：请在管理面板配置联系方式";
+    std::string contact = "WeChat: (未配置)\nQQ: (未配置)\nEmail: (未配置)";
     std::string background_id;
     int background_blur = 14;
     int background_dim = 28;
@@ -69,7 +76,7 @@ struct SiteSettings {
     bool allow_video = false;
     bool show_filenames = false;
     bool hero_enabled = true;
-    std::string version = "v1.4";
+    std::string version = "v1.5";
     std::string tag_rules;
     std::string guide;
     std::string upload_rules;
@@ -205,11 +212,22 @@ struct QueryParams {
     bool include_hidden = false;
     bool unrestricted_rating = false;
     std::unordered_set<std::string> allowed_ratings;
+    bool only_untagged = false;
+    std::string visibility_filter; // "", "hidden", "public"
+    std::string rating_scope;      // "", "all_ages", "R18", "AI", "Coser"
+    bool no_source = false;
+    std::string orientation;        // "", "landscape", "portrait", "square"
+    std::string min_res;            // "", "2k", "4k"
+    bool liked_only = false;
+    std::string tag_mode = "and";   // "and" | "or"
+    bool collapse_series = false;
+    bool exclude_series = false;
 };
 
 struct TagVocabEntry {
     std::string key, zh, en, category;
     std::vector<std::string> aliases;
+    std::vector<std::string> implies;
 };
 
 struct TagBatchItem {
@@ -233,6 +251,8 @@ struct AutotagTask {
     std::string rating_suggestion;
     std::vector<std::string> raw_tags;
     std::string note, error, created_utc, updated_utc, applied_batch_id;
+    std::string mode, artist;
+    int64_t claimed_epoch = 0;
 };
 
 struct ImageTagEdit {
@@ -249,6 +269,11 @@ struct ImageTagUpdate {
     bool changed() const { return tags != image->tags || visible != image->visible; }
 };
 
+struct ImageSourceUpdate {
+    ImageItem* image = nullptr;
+    std::string source_url, pixiv_id, danbooru_id, artist;
+};
+
 struct TagWrite {
     std::vector<ImageTagUpdate> images;
     std::optional<std::vector<std::string>> extra_tags;
@@ -256,6 +281,8 @@ struct TagWrite {
     std::optional<std::vector<TagVocabEntry>> vocab;
     std::optional<std::vector<AutotagTask>> queue;
     bool bump_revision = false;
+    std::vector<ImageSourceUpdate> sources;
+    std::vector<std::pair<ImageItem*, std::string>> checked_images;
 };
 
 void to_json(json& j, const TagVocabEntry& entry);
@@ -281,18 +308,25 @@ std::vector<std::string> normalize_rating_selection(const std::vector<std::strin
                                                     bool legacy_implicit_all_ages,
                                                     bool allow_gated);
 bool matches_query(const ImageItem& item, const QueryParams& params);
+bool natural_less(const std::string& a, const std::string& b);
+bool image_allowed_by_rating(const ImageItem& it,
+                             bool unrestricted,
+                             const std::unordered_set<std::string>& allowed);
 
 class Store {
 public:
     static constexpr size_t max_tag_batches = 200;
-    static constexpr size_t max_autotag_tasks = 2000;
+    static constexpr size_t max_autotag_tasks = 10000;
 
     explicit Store(Paths paths);
     ~Store();
 
     bool init();
-    ScanResult reindex(bool force_full = false);
-    bool start_reindex_async(bool force_full = false);
+    ScanResult reindex(bool force_full = false, const std::string& folder_filter = "");
+    bool start_reindex_async(bool force_full = false, const std::string& folder_filter = "");
+    bool start_phash_scan_async(int max_distance = 8);
+    json phash_status() const;
+    void prune_phash_groups_locked(const std::unordered_set<std::string>& removed_ids);
 
     const Paths& paths() const { return paths_; }
 
@@ -303,6 +337,8 @@ public:
     SiteSettings settings_copy();
     AdminAccount admin_copy();
     std::string review_rules_hash_locked() const;
+    static std::string default_tag_rules();
+    static std::string default_upload_rules();
     std::string effective_tag_rules_locked() const;
     std::string effective_upload_rules_locked() const;
 
@@ -313,21 +349,33 @@ public:
 
     // 卡片 JSON 序列化（调用方持 shared/unique lock）
     json image_to_card_locked(const ImageItem& it, const UserAccount* user) const;
-    bool image_allowed_by_rating_locked(const ImageItem& it,
-                                        bool unrestricted,
-                                        const std::unordered_set<std::string>& allowed) const;
+    bool image_is_untagged_locked(const ImageItem& im) const;
     int image_likes_locked(const std::string& image_id) const;
     bool user_liked_locked(const UserAccount* user, const std::string& image_id) const;
 
     // 查询引擎
     json query_images(const QueryParams& qp, const std::string& user_id);
+    std::vector<std::string> matching_image_ids_locked(const QueryParams& qp) const;
     json list_tags(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, const std::string& q_filter, bool include_extra = false, size_t max_items = 0);
     json list_tags_locked(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, const std::string& q_filter, bool include_extra = false, size_t max_items = 0) const;
+    json list_tags_for_query(const QueryParams& qp, const std::string& user_id,
+                             const std::string& q_filter, size_t max_items = 400) const;
     json list_folders(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed);
+    bool is_series_folder_locked(const std::string& folder) const;
     std::optional<ImageItem> find_image(const std::string& id);
     std::pair<bool, std::string> add_extra_tag(const std::string& raw_name);
     int delete_tag(const std::string& raw_name);
     json tag_vocab_locked(bool admin) const;
+    std::vector<std::string> folder_tags_for_locked(const std::string& folder) const;
+    std::string canonicalize_tag_locked(const std::string& raw,
+                                        const std::vector<TagVocabEntry>* vocab_override = nullptr) const;
+    std::vector<std::string> expand_implies_locked(const std::vector<std::string>& tags,
+                                                   const std::vector<TagVocabEntry>* vocab_override = nullptr) const;
+    ImageTagUpdate build_tag_update_locked(ImageItem& image, const ImageTagEdit& edit,
+                                           bool expand_implies = true,
+                                           const std::vector<TagVocabEntry>* vocab_override = nullptr) const;
+    const UserAccount* find_user_locked(std::string_view user_id) const;
+    UserAccount* find_user_locked(std::string_view user_id);
     ImageItem* find_image_locked(const std::string& id);
     const ImageItem* find_image_locked(const std::string& id) const;
     bool tag_vocab_corrupt() const { return tag_vocab_corrupt_; }
@@ -373,6 +421,8 @@ public:
     std::vector<UserAccount> users_;
     std::vector<BackgroundItem> backgrounds_;
     std::vector<std::string> exclude_folders_;
+    std::vector<std::string> no_tag_folders_{"待分类", "Pixiv", "新增上传"};
+    std::vector<std::string> series_folders_;
     int max_depth_ = 6;
 
     std::vector<UploadSubmission> uploads_;
@@ -389,9 +439,14 @@ public:
     std::atomic<int> scan_total_{0};
     ScanResult last_scan_;
     std::vector<std::string> scan_log_;
+    std::atomic<bool> phash_running_{false};
+    std::atomic<int> phash_current_{0};
+    std::atomic<int> phash_total_{0};
 
 private:
-    ScanResult reindex_body(bool force_full);
+    std::vector<const ImageItem*> matching_images_locked(const QueryParams& qp, const UserAccount* user = nullptr) const;
+    ScanResult reindex_body(bool force_full, const std::string& folder_filter = "");
+    void phash_scan_body(int max_distance);
     void load_all_locked();
     void rebuild_like_index_locked();
     void apply_image_aliases_locked();
@@ -403,8 +458,15 @@ private:
     bool tag_vocab_corrupt_ = false;
     bool tag_batches_corrupt_ = false;
     bool autotag_queue_corrupt_ = false;
+    std::atomic<bool> stop_requested_{false};
     std::mutex scan_thread_mtx_;
     std::thread scan_thread_;
+    int phash_max_dist_ = 8;
+    json phash_groups_ = json::array();
+    std::string phash_last_error_;
+    std::string phash_finished_utc_;
+    std::mutex phash_thread_mtx_;
+    std::thread phash_thread_;
     std::mutex thumb_mtx_;
     std::condition_variable thumb_done_;
     std::unordered_set<std::filesystem::path> thumb_running_;

@@ -8,7 +8,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
   const toast = (m, k) => UI.toast(m, k);
 
   let pendingImageId = null;
@@ -235,6 +235,11 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    for (const id of ['tagSuggestInput', 'directTagInput', 'uploadTags']) {
+      const input = $(id);
+      if (input) UI.bindTagAutocomplete(input, { splitSpace: id !== 'directTagInput' });
+    }
+
     const tagHint = $('tagSuggestHint');
     if (tagHint) tagHint.textContent = t('contribute.tagExamples');
     const upHint = $('uploadTagHint');
@@ -309,7 +314,5 @@
     openTagEdit,
     openDeleteSuggest,
     openUpload,
-    TAG_HINT,
-    DIRECT_TAG_HINT,
   };
 })();

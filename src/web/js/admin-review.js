@@ -5,7 +5,7 @@
   const Admin = window.Admin;
   const { loadOverview, notifyLibraryChanged } = Admin._core;
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
   // 约束：这是服务端约定的实际目录名，切换语言时仍使用同一目录。
   const defaultUploadFolder = '新增上传';
 
@@ -412,7 +412,10 @@
 
     const approveAll = $('reviewApproveAll');
     if (approveAll) approveAll.addEventListener('click', async () => {
-      for (const [kind, rows] of Object.entries(pickedReviewRows())) {
+      const picked = pickedReviewRows();
+      const anyPicked = Object.values(picked).some((rows) => rows.length > 0);
+      for (const [kind, rows] of Object.entries(picked)) {
+        if (anyPicked && !rows.length) continue;
         await reviewAct(kind, 'approve', rows.length ? rows : null);
       }
     });
@@ -421,15 +424,18 @@
     if (rejectAll) rejectAll.addEventListener('click', async () => {
       const reasonInput = $('reviewRejectReason');
       const reason = reasonInput ? reasonInput.value.trim() : '';
+      const picked = pickedReviewRows();
+      const anyPicked = Object.values(picked).some((rows) => rows.length > 0);
       let rejected = 0;
-      for (const [kind, rows] of Object.entries(pickedReviewRows())) {
+      for (const [kind, rows] of Object.entries(picked)) {
+        if (anyPicked && !rows.length) continue;
         rejected += await reviewAct(kind, 'reject', rows.length ? rows : null, reason);
       }
       if (rejected && reasonInput && reasonInput.value.trim() === reason) reasonInput.value = '';
     });
   }
 
-  /** 勾选了的行；一条都没勾就返回空数组（调用方据此退化为「处理全部待审」）。 */
+  /** 勾选了的行；全页一条都没勾时才由调用方退化为「处理全部待审」，否则仅处理已勾分类。 */
   function pickedReviewRows() {
     const pick = (hostId) => Array.from(document.querySelectorAll(`#${hostId} .review-row`))
       .filter((r) => {

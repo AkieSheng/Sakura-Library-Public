@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_set>
 #include <utility>
@@ -60,37 +62,39 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
     if (!atok.empty()) {
         std::string payload;
         if (crypto::verify_token(base_key, atok, payload)) {
-            try {
-                auto j = json::parse(payload);
-                const auto exp = j.value("exp", int64_t(0));
-                if (j.value("role", "") == "admin" && exp > now) {
+            const auto j = json::parse(payload, nullptr, false);
+            if (j.is_object()) {
+                const auto exp_it = j.find("exp");
+                const int64_t exp = (exp_it != j.end() && exp_it->is_number_integer()) ? exp_it->get<int64_t>() : 0;
+                if (string_field(j, "role") == "admin" && exp > now) {
                     id.is_admin = true;
                     id.admin_exp = exp;
-                    id.admin_csrf = j.value("csrf", "");
+                    id.admin_csrf = string_field(j, "csrf");
                 }
-            } catch (...) {}
+            }
         }
     }
 
     if (!utok.empty()) {
         std::string payload;
         if (crypto::verify_token(user_key, utok, payload)) {
-            try {
-                auto j = json::parse(payload);
-                if (j.value("role", "") == "user" && j.value("exp", int64_t(0)) > now) {
-                    std::string uid = j.value("uid", "");
+            const auto j = json::parse(payload, nullptr, false);
+            if (j.is_object()) {
+                const auto exp_it = j.find("exp");
+                const int64_t exp = (exp_it != j.end() && exp_it->is_number_integer()) ? exp_it->get<int64_t>() : 0;
+                if (string_field(j, "role") == "user" && exp > now) {
+                    const std::string uid = string_field(j, "uid");
                     std::shared_lock lk(store_.mutex());
-                    for (const auto& u : store_.users_) {
-                        if (u.id == uid && !u.banned && u.salt == j.value("version", "")) {
-                            id.user_id = u.id;
-                            id.username = u.username;
-                            id.user_salt = u.salt;
-                            id.human_verified = j.value("hv", true);
-                            break;
-                        }
+                    if (const auto* u = store_.find_user_locked(uid);
+                        u && !u->banned && u->salt == string_field(j, "version")) {
+                        id.user_id = u->id;
+                        id.username = u->username;
+                        id.user_salt = u->salt;
+                        const auto hv_it = j.find("hv");
+                        id.human_verified = (hv_it != j.end() && hv_it->is_boolean()) ? hv_it->get<bool>() : true;
                     }
                 }
-            } catch (...) {}
+            }
         }
     }
     return id;
@@ -114,12 +118,10 @@ void Router::resolve_rating(const Identity& id, bool& unrestricted, std::unorder
         allowed.insert("all_ages");
         return;
     }
-    for (const auto& u : store_.users_) {
-        if (u.id != id.user_id) continue;
-        for (const auto& t : core::normalize_rating_selection(u.rating_tags, !u.has_rating_scope, u.rating_unlocked)) {
+    if (const auto* u = store_.find_user_locked(id.user_id)) {
+        for (const auto& t : core::normalize_rating_selection(u->rating_tags, !u->has_rating_scope, u->rating_unlocked)) {
             allowed.insert(core::to_lower_ascii(t));
         }
-        break;
     }
 }
 
@@ -181,30 +183,35 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
         const std::string header_from = body.value("headerFrom", "");
         const std::string envelope_from = body.value("envelopeFrom", "");
         const std::string code = body.value("code", "");
-        const bool auth_passed = body.value("spfPass", false) ||
-                                 body.value("dkimPass", false) ||
-                                 body.value("dmarcPass", false);
+        const bool spf_pass = body.value("spfPass", false);
+        const bool dkim_pass = body.value("dkimPass", false);
+        const bool dmarc_pass = body.value("dmarcPass", false);
+        const std::string lower_header = core::to_lower_ascii(header_from);
+        const std::string lower_envelope = core::to_lower_ascii(envelope_from);
         bool matched = false;
-        std::vector<std::string> candidates;
-        for (const std::string& addr : {from, header_from, envelope_from}) {
-            if (!addr.empty() && std::find(candidates.begin(), candidates.end(), addr) == candidates.end()) {
-                candidates.push_back(addr);
-            }
+        std::string primary;
+        // 仅在 DMARC 通过（或 DKIM 通过且信封与头地址完全一致）时采信 headerFrom；
+        // SPF 通过只用于确认精确匹配的 envelopeFrom，禁止交叉套用到不同的 headerFrom。
+        const bool header_trusted = !lower_header.empty() &&
+                                    (dmarc_pass || (dkim_pass && !lower_envelope.empty() && lower_envelope == lower_header));
+        if (header_trusted) {
+            primary = header_from;
+            matched = email_verify_mgr_.confirm_webhook(header_from, code, true);
         }
-        for (const auto& addr : candidates) {
-            if (email_verify_mgr_.confirm_webhook(addr, code, auth_passed)) {
-                matched = true;
-                break;
-            }
+        if (!matched && spf_pass && !lower_envelope.empty()) {
+            if (primary.empty()) primary = envelope_from;
+            matched = email_verify_mgr_.confirm_webhook(envelope_from, code, true);
         }
         std::string domain = "unknown";
-        const std::string& primary = candidates.empty() ? from : candidates.front();
+        if (primary.empty()) primary = from;
         if (auto at = primary.find('@'); at != std::string::npos && at + 1 < primary.size()) {
             domain = primary.substr(at + 1);
         }
         std::cerr << "[sakura-mail] webhook matched=" << (matched ? 1 : 0)
                   << " domain=" << domain
-                  << " auth=" << (auth_passed ? 1 : 0)
+                  << " spf=" << (spf_pass ? 1 : 0)
+                  << " dkim=" << (dkim_pass ? 1 : 0)
+                  << " dmarc=" << (dmarc_pass ? 1 : 0)
                   << " cc=" << (req.header("cf-ipcountry").empty() ? "-" : req.header("cf-ipcountry"))
                   << '\n';
         ok_json(resp, {{"ok", true}, {"matched", matched}});
@@ -256,12 +263,15 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
             if (!prev_tok.empty()) {
                 std::string prev_raw;
                 if (crypto::verify_token(fp_key, prev_tok, prev_raw)) {
-                    try {
-                        auto prev = json::parse(prev_raw);
+                    const auto prev = json::parse(prev_raw, nullptr, false);
+                    if (prev.is_object()) {
                         had_valid_fp = true;
-                        prev_cat = prev.value("cat", "");
-                        prev_asn = prev.value("asn", uint32_t(0));
-                        prev_cc = prev.value("cc", "");
+                        prev_cat = string_field(prev, "cat");
+                        const auto asn_it = prev.find("asn");
+                        prev_asn = (asn_it != prev.end() && asn_it->is_number_unsigned())
+                                       ? asn_it->get<uint32_t>()
+                                       : 0;
+                        prev_cc = string_field(prev, "cc");
                         // 1. 跨国家码变更（如 JP -> US）视为实质网络切换
                         if (!prev_cc.empty() && !risk.edge_country.empty() && prev_cc != risk.edge_country) {
                             attr_changed = true;
@@ -272,7 +282,7 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
                             risk.requires_human_verify()) {
                             attr_changed = true;
                         }
-                    } catch (...) {}
+                    }
                 }
             }
             // 本次 DNS 未解析出属性时保留上次已确认的类别与 ASN，防止 60s 缓存过期后误判突变
@@ -391,6 +401,15 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
             std::lock_guard guard(auth_mutex_);
             auto now = unix_now();
             std::erase_if(revoked_, [&](const auto& item) { return item.second <= now; });
+            static constexpr size_t kMaxRevokedEntries = 16384;
+            if (revoked_.size() >= kMaxRevokedEntries) {
+                std::vector<std::pair<int64_t, std::string>> order;
+                order.reserve(revoked_.size());
+                for (const auto& [tok, exp] : revoked_) order.emplace_back(exp, tok);
+                const size_t evict = order.size() / 4;
+                std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(evict), order.end());
+                for (size_t i = 0; i < evict; ++i) revoked_.erase(order[i].second);
+            }
             revoked_[req.cookie(admin ? "sakura_session" : "sakura_user")] = now + (admin ? 7 : 30) * 86400;
         }
     }
@@ -431,12 +450,26 @@ static json build_admin_folders_locked(const core::Store& store) {
     }
     json folders = json::array();
     for (const auto& [name, stats] : fstats) {
-        folders.push_back({{"name", name}, {"count", stats.first}, {"visible", stats.second}});
+        folders.push_back({{"name", name}, {"count", stats.first}, {"visible", stats.second},
+                           {"isSeries", store.is_series_folder_locked(name)}});
     }
     return folders;
 }
 
 bool Router::handle_admin(const http::Request& req, http::Response& resp, Identity& id) {
+    if (handle_admin_auth_and_worker(req, resp, id)) return true;
+
+    // 其余所有 /api/admin/* 接口均需管理员鉴权 + 写操作 CSRF 校验
+    if (!require_admin(req, resp, id, true)) return true;
+    if (autotag_admin_routes(store_, req, resp)) return true;
+    if (admin_routes(store_, req, resp)) return true;
+    if (review_routes(store_, req, resp, {}, true)) return true;
+
+    return handle_admin_library_meta(req, resp, id) ||
+           handle_admin_site_and_users(req, resp, id);
+}
+
+bool Router::handle_admin_auth_and_worker(const http::Request& req, http::Response& resp, Identity& id) {
     if (req.path == "/api/admin/session" && req.method == "GET") {
         if (!id.is_admin) {
             if (!req.cookie("sakura_session").empty())
@@ -485,9 +518,7 @@ bool Router::handle_admin(const http::Request& req, http::Response& resp, Identi
 
     // Worker 优先走回环鉴权，允许本机进程凭令牌调用。
     if (req.path.starts_with("/api/admin/autotag/worker/")) {
-        if (!sakura::util::is_loopback_ip(req.remote_ip) ||
-            !req.header("cf-ray").empty() || !req.header("x-forwarded-for").empty() ||
-            !req.header("cf-connecting-ip").empty() || !req.header("forwarded").empty()) {
+        if (!is_direct_loopback(req)) {
             err_json(resp, 403, "仅允许本机回环访问");
             return true;
         }
@@ -507,17 +538,9 @@ bool Router::handle_admin(const http::Request& req, http::Response& resp, Identi
                 return true;
             }
             token = crypto::random_hex(32);
-            auto tmp = path;
-            tmp += "." + crypto::random_hex(8) + ".tmp";
-            std::ofstream output(tmp, std::ios::binary);
-            std::error_code ec;
-#ifndef _WIN32
-            if (output) fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
-#endif
-            if (!ec) output << token << '\n';
-            output.close();
-            if (ec || !output || !sakura::util::replace_file_atomic(tmp, path, ec)) {
-                sakura::util::remove_quiet(tmp);
+            try {
+                core::write_file_atomic(path, token + "\n", true);
+            } catch (const std::exception&) {
                 err_json(resp, 500, "无法保存 Worker 令牌");
                 return true;
             }
@@ -530,12 +553,10 @@ bool Router::handle_admin(const http::Request& req, http::Response& resp, Identi
         if (autotag_worker_routes(store_, req, resp, is_admin_csrf_ok)) return true;
     }
 
-    // 其余所有 /api/admin/* 接口均需管理员鉴权 + 写操作 CSRF 校验
-    if (!require_admin(req, resp, id, true)) return true;
-    if (autotag_admin_routes(store_, req, resp)) return true;
-    if (admin_routes(store_, req, resp)) return true;
-    if (review_routes(store_, req, resp, {}, true)) return true;
+    return false;
+}
 
+bool Router::handle_admin_library_meta(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/admin/overview" && req.method == "GET") {
         std::shared_lock lk(store_.mutex());
         int hidden = 0;
@@ -647,36 +668,172 @@ bool Router::handle_admin(const http::Request& req, http::Response& resp, Identi
         if (body.contains("remove") && body["remove"].is_array()) {
             for (const auto& x : body["remove"]) if (x.is_string()) rem.push_back(x.get<std::string>());
         }
-        if (ids.empty() || (add.empty() && rem.empty() && !body.contains("visible"))) {
+        const auto empty_tag = [](const std::string& tag) { return core::normalize_tag(tag).empty(); };
+        std::erase_if(add, empty_tag);
+        std::erase_if(rem, empty_tag);
+        std::optional<bool> visible_opt;
+        if (body.contains("visible") && body["visible"].is_boolean()) visible_opt = body["visible"].get<bool>();
+        const auto filter = body.find("filter");
+        const bool use_filter = ids.empty() && filter != body.end() && filter->is_object();
+        if ((ids.empty() && !use_filter) || (add.empty() && rem.empty() && !visible_opt.has_value())) {
             err_json(resp, 400, "请选择图片和需要更改的内容");
             return true;
         }
         std::unique_lock lk(store_.mutex());
-        int updated = 0;
-        for (const auto& iid : ids) {
-            auto idx = store_.id_to_idx_.find(iid);
-            if (idx == store_.id_to_idx_.end()) continue;
-            auto& im = store_.images_[idx->second];
-            const auto old_tags = im.tags;
-            const bool was_visible = im.visible;
-            for (const auto& t : add) {
-                bool exists = false;
-                for (const auto& e : im.tags) if (core::to_lower_ascii(e) == core::to_lower_ascii(t)) { exists = true; break; }
-                if (!exists) im.tags.push_back(t);
+        if (use_filter) {
+            // 在同一把锁下筛选和写入，避免图库在两步之间发生变化。
+            const auto matched = store_.matching_image_ids_locked(parse_admin_filter(*filter));
+            if (matched.empty()) {
+                ok_json(resp, {{"ok", true}, {"updated", 0}, {"changed", 0}, {"requested", 0}, {"batchId", ""}});
+                return true;
             }
-            for (const auto& t : rem) {
-                im.tags.erase(std::remove_if(im.tags.begin(), im.tags.end(), [&](const std::string& e) {
-                    return core::to_lower_ascii(e) == core::to_lower_ascii(t);
-                }), im.tags.end());
-            }
-            if (body.contains("visible") && body["visible"].is_boolean()) im.visible = body["visible"].get<bool>();
-            if (old_tags != im.tags || was_visible != im.visible) ++updated;
+            ids.insert(matched.begin(), matched.end());
         }
-        if (updated) { ++store_.revision_; store_.save_library_locked(); }
-        ok_json(resp, {{"ok", true}, {"updated", updated}, {"changed", updated}, {"requested", ids.size()}});
+        if (store_.tag_batches_corrupt()) {
+            err_json(resp, 500, "标签批次记录已损坏");
+            return true;
+        }
+        if (store_.scan_running_) {
+            err_json(resp, 409, "图库正在重新索引，请稍后重试");
+            return true;
+        }
+        const core::ImageTagEdit edit{std::move(add), std::move(rem), visible_opt};
+        core::TagBatchRecord batch;
+        batch.source = "manual";
+        core::TagWrite write;
+        for (const auto& iid : ids) {
+            auto* im = store_.find_image_locked(iid);
+            if (!im) continue;
+            auto update = store_.build_tag_update_locked(*im, edit, true);
+            if (!update.changed()) continue;
+            batch.items.push_back(std::move(update.delta));
+            write.images.push_back(std::move(update));
+        }
+        const auto updated = write.images.size();
+        std::string batch_id;
+        if (updated) {
+            batch.batch_id = batch_id = crypto::random_hex(16);
+            batch.created_utc = core::now_utc_iso();
+            write.batches = store_.tag_batches_;
+            write.batches->push_back(std::move(batch));
+            store_.commit_tag_write_locked(std::move(write));
+        }
+        ok_json(resp, {{"ok", true}, {"updated", updated}, {"changed", updated},
+                       {"requested", ids.size()}, {"batchId", batch_id}});
         return true;
     }
 
+    if (req.path == "/api/admin/index-options") {
+        if (req.method == "GET") {
+            std::shared_lock lk(store_.mutex());
+            ok_json(resp, {{"exclude", store_.exclude_folders_}, {"maxDepth", store_.max_depth_},
+                           {"noTagFolders", store_.no_tag_folders_}, {"seriesFolders", store_.series_folders_}});
+            return true;
+        } else if (req.method == "POST") {
+            auto body = parse_json_body(req);
+            std::unique_lock lk(store_.mutex());
+            if (body.contains("exclude") && body["exclude"].is_array()) {
+                store_.exclude_folders_.clear();
+                for (const auto& x : body["exclude"]) if (x.is_string()) store_.exclude_folders_.push_back(x.get<std::string>());
+            }
+            const auto update_folders = [&](const char* key, std::vector<std::string>& folders, bool as_tag) {
+                const auto entries = body.find(key);
+                if (entries == body.end() || !entries->is_array()) return;
+                std::unordered_set<std::string> seen;
+                folders.clear();
+                for (const auto& x : *entries) {
+                    if (!x.is_string()) continue;
+                    auto folder = x.get<std::string>();
+                    if (as_tag) {
+                        folder = core::normalize_tag(folder);
+                    } else {
+                        std::replace(folder.begin(), folder.end(), '\\', '/');
+                        folder = sakura::util::trim(folder);
+                    }
+                    if (!folder.empty() && seen.insert(core::to_lower_ascii(folder)).second)
+                        folders.push_back(std::move(folder));
+                }
+            };
+            update_folders("noTagFolders", store_.no_tag_folders_, true);
+            update_folders("seriesFolders", store_.series_folders_, false);
+            if (body.contains("maxDepth") && body["maxDepth"].is_number_integer())
+                store_.max_depth_ = std::clamp(body["maxDepth"].get<int>(), 1, 12);
+            store_.save_index_options_locked();
+            ok_json(resp, {{"ok", true}, {"exclude", store_.exclude_folders_}, {"maxDepth", store_.max_depth_},
+                           {"noTagFolders", store_.no_tag_folders_}, {"seriesFolders", store_.series_folders_}});
+            return true;
+        }
+    }
+
+    if (req.path == "/api/admin/reindex" && req.method == "POST") {
+        const bool force_full = req.query_param("forceFull") == "true";
+        auto folder = req.query_param("folder");
+        if (!req.query.contains("folder") && !req.body.empty()) {
+            const auto body = parse_json_body(req);
+            if (auto it = body.find("folder"); it != body.end() && it->is_string()) folder = it->get<std::string>();
+        }
+        bool started;
+        try {
+            started = store_.start_reindex_async(force_full, folder);
+        } catch (const std::exception& ex) {
+            err_json(resp, 400, ex.what());
+            return true;
+        }
+        ok_json(resp, {
+            {"ok", true},
+            {"running", true},
+            {"message", started ? "已开始重新索引" : "已有索引任务在运行"},
+        });
+        return true;
+    }
+
+    if (req.path == "/api/admin/reindex/status" && req.method == "GET") {
+        std::shared_lock lk(store_.mutex());
+        const bool scanning = store_.scan_running_.load();
+        ok_json(resp, {
+            {"running", scanning},
+            {"phase", scanning ? "scanning" : "idle"},
+            {"current", scanning ? store_.scan_current_.load() : store_.last_scan_.total},
+            {"total", scanning ? store_.scan_total_.load() : store_.last_scan_.total},
+            {"detail", nullptr},
+            {"finishedUtc", store_.last_scan_.finished_utc},
+            {"last", {
+                {"total", store_.last_scan_.total}, {"added", store_.last_scan_.added},
+                {"removed", store_.last_scan_.removed}, {"duplicates", store_.last_scan_.duplicates},
+                {"skippedFolders", store_.last_scan_.skipped_folders}, {"seconds", store_.last_scan_.seconds},
+            }},
+            {"log", store_.scan_log_},
+        });
+        return true;
+    }
+
+    if (req.path == "/api/admin/moves" && req.method == "GET") {
+        const int take = std::clamp(sakura::util::parse_int(req.query_param("take"), 50), 1, 500);
+        fs::path p = store_.paths().data_dir / "move-log.json";
+        json arr = json::array();
+        {
+            std::shared_lock lk(store_.mutex());
+            std::ifstream ifs(p);
+            if (ifs) {
+                arr = json::parse(ifs, nullptr, false);
+                if (arr.is_discarded() || !arr.is_array()) {
+                    std::cerr << "[sakura] failed to parse move-log.json\n";
+                    arr = json::array();
+                }
+            }
+        }
+        json entries = json::array();
+        for (auto it = arr.rbegin(); it != arr.rend() && static_cast<int>(entries.size()) < take; ++it) {
+            entries.push_back(*it);
+        }
+        ok_json(resp, {{"file", utf8_path(p)}, {"total", arr.size()}, {"entries", std::move(entries)}});
+        return true;
+    }
+
+    return false;
+}
+
+bool Router::handle_admin_site_and_users(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/admin/settings" && req.method == "POST") {
         auto body = parse_json_body(req);
         std::unique_lock lk(store_.mutex());
@@ -982,8 +1139,9 @@ bool Router::handle_admin(const http::Request& req, http::Response& resp, Identi
             if (!hist && x.status != "pending") continue;
             bool user_exists = false;
             json cur_perms = json::array();
-            for (const auto& u : store_.users_) {
-                if (u.id == x.user_id) { user_exists = true; cur_perms = u.review_permissions; break; }
+            if (const auto* u = store_.find_user_locked(x.user_id)) {
+                user_exists = true;
+                cur_perms = u->review_permissions;
             }
             pm.push_back({
                 {"id", x.id}, {"userId", x.user_id}, {"username", x.username}, {"kinds", x.kinds},
@@ -1015,79 +1173,13 @@ bool Router::handle_admin(const http::Request& req, http::Response& resp, Identi
         ok_json(resp, {
             {"tag", store_.effective_tag_rules_locked()},
             {"upload", store_.effective_upload_rules_locked()},
+            {"tagDefault", core::Store::default_tag_rules()},
+            {"uploadDefault", core::Store::default_upload_rules()},
             {"tagCustom", store_.settings_.tag_rules},
             {"uploadCustom", store_.settings_.upload_rules},
             {"hash", rhash}, {"minLength", 10}, {"maxLength", 2000},
             {"granted", granted}, {"acknowledged", acked},
         });
-        return true;
-    }
-
-    if (req.path == "/api/admin/index-options") {
-        if (req.method == "GET") {
-            std::shared_lock lk(store_.mutex());
-            ok_json(resp, {{"exclude", store_.exclude_folders_}, {"maxDepth", store_.max_depth_}});
-            return true;
-        } else if (req.method == "POST") {
-            auto body = parse_json_body(req);
-            std::unique_lock lk(store_.mutex());
-            if (body.contains("exclude") && body["exclude"].is_array()) {
-                store_.exclude_folders_.clear();
-                for (const auto& x : body["exclude"]) if (x.is_string()) store_.exclude_folders_.push_back(x.get<std::string>());
-            }
-            if (body.contains("maxDepth") && body["maxDepth"].is_number_integer())
-                store_.max_depth_ = std::clamp(body["maxDepth"].get<int>(), 1, 12);
-            store_.save_index_options_locked();
-            ok_json(resp, {{"ok", true}, {"exclude", store_.exclude_folders_}, {"maxDepth", store_.max_depth_}});
-            return true;
-        }
-    }
-
-    if (req.path == "/api/admin/reindex" && req.method == "POST") {
-        const bool started = store_.start_reindex_async(req.query_param("forceFull") == "true");
-        ok_json(resp, {
-            {"ok", true},
-            {"running", true},
-            {"message", started ? "已开始重新索引" : "已有索引任务在运行"},
-        });
-        return true;
-    }
-
-    if (req.path == "/api/admin/reindex/status" && req.method == "GET") {
-        std::shared_lock lk(store_.mutex());
-        const bool scanning = store_.scan_running_.load();
-        ok_json(resp, {
-            {"running", scanning},
-            {"phase", scanning ? "scanning" : "idle"},
-            {"current", scanning ? store_.scan_current_.load() : store_.last_scan_.total},
-            {"total", scanning ? store_.scan_total_.load() : store_.last_scan_.total},
-            {"detail", nullptr},
-            {"finishedUtc", store_.last_scan_.finished_utc},
-            {"last", {
-                {"total", store_.last_scan_.total}, {"added", store_.last_scan_.added},
-                {"removed", store_.last_scan_.removed}, {"duplicates", store_.last_scan_.duplicates},
-                {"skippedFolders", store_.last_scan_.skipped_folders}, {"seconds", store_.last_scan_.seconds},
-            }},
-            {"log", store_.scan_log_},
-        });
-        return true;
-    }
-
-    if (req.path == "/api/admin/moves" && req.method == "GET") {
-        const int take = std::clamp(sakura::util::parse_int(req.query_param("take"), 50), 1, 500);
-        fs::path p = store_.paths().data_dir / "move-log.json";
-        json arr = json::array();
-        {
-            std::shared_lock lk(store_.mutex());
-            std::ifstream ifs(p);
-            if (ifs) { try { ifs >> arr; } catch (...) {} }
-        }
-        if (!arr.is_array()) arr = json::array();
-        json entries = json::array();
-        for (auto it = arr.rbegin(); it != arr.rend() && static_cast<int>(entries.size()) < take; ++it) {
-            entries.push_back(*it);
-        }
-        ok_json(resp, {{"file", utf8_path(p)}, {"total", arr.size()}, {"entries", std::move(entries)}});
         return true;
     }
 

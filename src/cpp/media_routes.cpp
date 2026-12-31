@@ -127,7 +127,7 @@ bool Router::handle_media(const http::Request& req, http::Response& resp, const 
         else resolve_rating(identity, unrestricted, allowed);
         resp.set_header("Cache-Control", "private, no-store");
         if (!item || (!item->visible && !identity.is_admin && !worker_ok) ||
-            !store_.image_allowed_by_rating_locked(*item, unrestricted, allowed)) {
+            !core::image_allowed_by_rating(*item, unrestricted, allowed)) {
             err_json(resp, 404, "图片不存在");
             return true;
         }
@@ -294,6 +294,7 @@ void Router::handle_static(const http::Request& req, http::Response& resp, const
     resp.file_path = utf8_path(full);
     if (full.filename() == "index.html") {
         core::QueryParams query;
+        query.exclude_series = true;
         resolve_rating(id, query.unrestricted_rating, query.allowed_ratings);
         const auto day = core::today_local_date();
         query.seed = fnv1a_31(day);

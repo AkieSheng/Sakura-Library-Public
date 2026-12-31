@@ -28,16 +28,9 @@
 
   const VIEWS = ['hero', 'browse', 'community', 'rank', 'mine', 'user', 'settings', 'admin'];
 
-  // ------------------------------------------------------------ 首屏引导数据
-  //
-  // 服务端渲染首页时就把「主图是哪张、今日推荐条是哪 14 张、背景图用哪一档」算好嵌进来了
-  // （src/cpp/handlers.cpp），并给这几张图发了 preload。有了它，首屏图片从解析 HTML
-  // 那一刻就开始下载，而不是先等 session → settings → random 几个串行往返。
-  //
-  // 公网实测（2026-09-23，匿名、HTTP/3、冷浏览器缓存）：改之前第一张缩略图 5.5 秒才开始下载、
-  // 最后一张 9.1 秒结束；其中主图要等 /api/visitor/random（4.4 秒）才知道是谁。
-  //
-  // 读不到就退回原来的路（接口现取），所以这段是纯加速，不是必需依赖。
+  // ---- 首屏引导数据 ----
+  // 服务端直出首页时内嵌主图、推荐条与背景档位（src/cpp/media_routes.cpp）并预加载关键资源；
+  // 公网实测可避免先等 session → settings → random（改前首张 5.5s、尾张 9.1s），读不到则退回接口拉取。
   const homeBoot = (() => {
     const el = $('homeBoot');
     if (!el) return null;
@@ -98,7 +91,7 @@
     $('sidebar')?.classList.remove('is-open');
     $('sidebarBackdrop')?.classList.add('is-hidden');
     document.body.classList.remove('sidebar-open');
-    if (window.UI && UI.syncModalScroll) UI.syncModalScroll();
+    UI.syncModalScroll();
     $('navDrawer')?.classList.add('is-open');
     $('navDrawerBackdrop')?.classList.remove('is-hidden');
     $('navDrawerToggle')?.setAttribute('aria-expanded', 'true');
@@ -203,13 +196,13 @@
     }
 
     // 设置页交互：语言 / 明暗主题 / Monet 主题色 / 站点信息入口
-    $('setLangZh')?.addEventListener('click', () => { if (window.I18n) I18n.setLocale('zh-CN'); });
-    $('setLangEn')?.addEventListener('click', () => { if (window.I18n) I18n.setLocale('en-US'); });
+    $('setLangZh')?.addEventListener('click', () => I18n.setLocale('zh-CN'));
+    $('setLangEn')?.addEventListener('click', () => I18n.setLocale('en-US'));
     $('setThemeLight')?.addEventListener('click', () => applyTheme('light'));
     $('setThemeDark')?.addEventListener('click', () => applyTheme('dark'));
     document.querySelectorAll('#settingsSeeds .settings-seed-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (window.UI && UI.applySeed) UI.applySeed(btn.dataset.seed);
+        UI.applySeed(btn.dataset.seed);
         syncSettingsControls();
       });
     });
@@ -241,7 +234,7 @@
     $('sidebar')?.classList.remove('is-open');
     $('sidebarBackdrop')?.classList.add('is-hidden');
     document.body.classList.remove('sidebar-open');
-    if (window.UI && UI.syncModalScroll) UI.syncModalScroll();
+    UI.syncModalScroll();
     closeNavDrawer();
 
     VIEWS.forEach((v) => {
@@ -327,7 +320,7 @@
    *
    * 改这里时同步根 `README.md` 顶部那一行 —— 那是同一件事面向使用者的表述。
    */
-  const APP_VERSION = 'v1.4';
+  const APP_VERSION = 'v1.5';
 
   function renderVersion() {
     const version = (app.settings && app.settings.version) || APP_VERSION;
@@ -818,8 +811,9 @@
       // 只备这一张 —— 两张都备等于多下两份清晰档，慢网下反而拖了正在看的那张。
       // warmHeroCandidate 按 (id, width) 去重，所以重复调用不会重复下载。
       if (app.heroPool.length) warmHeroCandidate(app.heroPool[0]);
-    } catch (_) {
+    } catch (err) {
       /* 预取失败不影响点击：nextRandom 会自己再取一次 */
+      console.warn('[app] hero prefetch failed:', err);
     } finally {
       app.heroPoolFetching = false;
     }
@@ -946,7 +940,7 @@
     (item.tags || []).forEach((tag) => {
       const chip = document.createElement('span');
       chip.className = 'tag-chip';
-      chip.textContent = window.I18n ? window.I18n.tagLabel(tag) : tag;
+      chip.textContent = I18n.tagLabel(tag);
       tags.appendChild(chip);
     });
   }
@@ -1103,8 +1097,9 @@
     try {
       const data = await API.images({ sort: 'random', pageSize: 14, seed: stripSeed() });
       renderStripItems(data.items || []);
-    } catch (_) {
+    } catch (err) {
       stripRenderedFor = null;   // 失败就允许下次重试
+      console.warn('[app] daily strip load failed:', err);
     }
   }
 
@@ -1164,7 +1159,7 @@
           $('sidebar')?.classList.remove('is-open');
           $('sidebarBackdrop')?.classList.add('is-hidden');
           document.body.classList.remove('sidebar-open');
-          if (window.UI && UI.syncModalScroll) UI.syncModalScroll();
+          UI.syncModalScroll();
           closeNavDrawer();
           break;
         default:
@@ -1204,7 +1199,7 @@
   async function loadTagVocab() {
     try {
       const result = await API.tagVocab();
-      window.I18n?.setTagVocab(result.entries);
+      I18n.setTagVocab(result.entries);
       if (app.hero) renderHeroTags(app.hero);
       window.dispatchEvent(new Event('tag-vocab:changed'));
     } catch (err) {
@@ -1230,7 +1225,7 @@
     get heroOriginal() { return app.heroOriginal === true; },
     // 站点公开设置，与 hero 同理：加载完才有内容，赋值会在启动时固化一个空对象。
     get settings() { return app.settings; },
-    // 产品版本号，取值只有一处（本文件顶部的 APP_VERSION）。
+    // 出厂默认版本号（UI 渲染时优先使用服务端公开设置的 version）。
     get version() { return APP_VERSION; },
     /** 按当前顶栏高度重算首屏偏移。 */
     syncHeroOffset,
@@ -1241,15 +1236,7 @@
       initHeroOffset();
       renderVersion();
 
-      // 主图优先，其余次要（站长明确的要求）。三条都服务于这一点：
-      //  1. 交互先接线：按钮监听器必须在 `await Auth.ready` 之前注册。那一句要等一次
-      //     /api/user/session 往返（公网实测 0.6~2.4 秒），接线晚于它就等于「页面看着好了、
-      //     点「换一张」却毫无反应」。
-      //  2. 主图先于推荐条：先渲染主图、再渲染推荐条，于是主图的 160 与清晰档先发出请求，
-      //     服务端那道先进先出的缩略图闸门也就先服务主图。原先顺序相反（先推荐条），
-      //     等于让 14 张次要的小图排在主图前面。
-      //  3. 不拖到身份探测之后再画：数据就在这份 HTML 里（服务端算好的引导数据），
-      //     图片的 preload 在解析 HTML 时已经排进队列。
+      // 顺序：交互接线必须在 await Auth.ready（公网实测 0.6~2.4s）之前注册；主图渲染先于推荐条，避免次要缩略图抢占带宽与解码闸门。
       bindHeroControls();
       bindViewTabs();
       bindNavDrawer();

@@ -1,6 +1,6 @@
 # 桜色図書館 · Sakura Library
 
-![Version](https://img.shields.io/badge/version-v1.4-b8326a?style=flat-square) ![Backend](https://img.shields.io/badge/backend-C%2B%2B20-00599C?style=flat-square) ![Frontend](https://img.shields.io/badge/frontend-Zero--Build%20HTML%2FCSS%2FJS-f7df1e?style=flat-square) ![Design](https://img.shields.io/badge/design-Material%20Design%203-6750a4?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f?style=flat-square) ![Live Demo](https://img.shields.io/badge/demo-akie.dpdns.org-1a73e8?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5-b8326a?style=flat-square) ![Backend](https://img.shields.io/badge/backend-C%2B%2B20-00599C?style=flat-square) ![Frontend](https://img.shields.io/badge/frontend-Zero--Build%20HTML%2FCSS%2FJS-f7df1e?style=flat-square) ![Design](https://img.shields.io/badge/design-Material%20Design%203-6750a4?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f?style=flat-square) ![Live Demo](https://img.shields.io/badge/demo-akie.dpdns.org-1a73e8?style=flat-square)
 
 面向个人或小团队的自托管日系插画图库。将图片文件夹放入 `source-graph/` 即可开箱获得可浏览、可检索、可收藏、支持投稿审核与内容分级控制的私人图库站点。
 
@@ -21,8 +21,8 @@
 ## 核心特性
 
 - **视觉与交互**：Material Design 3 磨砂玻璃界面，支持浅色/深色模式、4 套动态主题色与中英双语即时切换；首页原图展示配真实加载进度环与每日推荐条，灯箱支持主色氛围模糊背景、键盘翻页与手势缩放。
-- **双语检索与目录即标签**：`source-graph/` 下的子目录名自动成为标签，支持中英文标签/别名双向检索、包含/排除标签组合筛选与多维排序。
-- **社区与分级治理**：支持全年龄、R18、AI、Coser 内容分级（R18 / Coser 需每日轮换邀请码解锁），涵盖用户收藏、历史、投稿与审核流，管理面板支持批量标签、目录移动、回收站与站点文案/背景定制。
+- **双语深度检索与合集阅读**：`source-graph/` 下的子目录名默认自动成为标签（支持配置 `noTagFolders` 不派生标签目录与 `implies` 蕴含规则），提供「标签 / 目录」双模式、分面实时计数、画幅/分辨率/`AND/OR` 筛选与合集连续阅读模式（`seriesFolders`）。
+- **社区、治理与体检去重**：支持全年龄、R18、AI、Coser 内容分级（R18 / Coser 需每日轮换邀请码解锁），涵盖用户收藏、历史、投稿与审核流；管理面板支持多作品索引（`extraFolders`）、一键按作品归档、目录合并、Tier -1 本地 AI 探测、联网溯源工作台与 64-bit dHash 感知哈希去重。
 - **轻量高性能架构**：单文件原生 C++20 服务端（无 Web 框架与外部数据库依赖）+ 零构建原生前端，内置多档宽度 WebP / JPEG 缩略图管线与服务端鉴权、PBKDF2 口令哈希及 CSRF 防护。
 
 ## 快速开始

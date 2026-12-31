@@ -4,9 +4,8 @@
 (function () {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => window.I18n?.t(key, params)
-    ?? (params ? `${key}:${Object.values(params).join(',')}` : key);
-  const permissionNames = (kinds) => new Intl.ListFormat(window.I18n?.locale).format(
+  const t = (key, params) => I18n.t(key, params);
+  const permissionNames = (kinds) => new Intl.ListFormat(I18n.locale).format(
     kinds.map((kind) => t(kind === 'tag' ? 'review.tagPermission' : 'review.uploadPermission')),
   );
   const close = (id) => {

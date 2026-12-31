@@ -2,7 +2,8 @@
 (function () {
   'use strict';
 
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
+  let tagAutocompleteId = 0;
 
   function toast(message, kind) {
     const host = document.getElementById('toasts');
@@ -51,6 +52,123 @@
       tags.push(tag);
     }
     return max > 0 ? tags.slice(0, max) : tags;
+  }
+
+  function bindTagAutocomplete(inputEl, {
+    hashMode = false, getExtraTags = () => [], getRecentTags = () => [],
+    onPick = null, limit = 16, splitSpace = false,
+  } = {}) {
+    const parent = inputEl.parentElement;
+    if (getComputedStyle(parent).position === 'static') parent.classList.add('tag-ac-host');
+    const menu = document.createElement('div');
+    menu.id = `tag-ac-${++tagAutocompleteId}`;
+    menu.className = 'tag-ac-menu is-hidden';
+    menu.setAttribute('role', 'listbox');
+    parent.appendChild(menu);
+    inputEl.setAttribute('role', 'combobox');
+    inputEl.setAttribute('aria-autocomplete', 'list');
+    inputEl.setAttribute('aria-controls', menu.id);
+    inputEl.setAttribute('aria-expanded', 'false');
+
+    const segment = hashMode ? /(?:^|\s)#([^\s,，#]*)$/ : splitSpace ? /([^,，\s]*)$/ : /([^,，]*)$/;
+    let active = -1;
+    let blurTimer;
+    const close = () => {
+      menu.classList.add('is-hidden');
+      inputEl.setAttribute('aria-expanded', 'false');
+      inputEl.removeAttribute('aria-activedescendant');
+    };
+
+    const refresh = () => {
+      const pos = inputEl.selectionStart ?? inputEl.value.length;
+      const before = inputEl.value.slice(0, pos);
+      const after = inputEl.value.slice(pos);
+      const match = before.match(segment);
+      if (!match) return close();
+      const needle = match[1].trim();
+      const recent = needle ? [] : getRecentTags();
+      let matches = I18n.searchTagVocab(needle, [...recent, ...getExtraTags()], recent.length ? Infinity : limit);
+      if (recent.length) {
+        const byKey = new Map(matches.map((item) => [item.key.toLowerCase(), item]));
+        const first = [];
+        for (const name of recent) {
+          const key = name.toLowerCase();
+          if (byKey.has(key)) first.push(byKey.get(key));
+          byKey.delete(key);
+        }
+        matches = [...first, ...byKey.values()].slice(0, limit);
+      }
+
+      menu.textContent = '';
+      active = -1;
+      inputEl.removeAttribute('aria-activedescendant');
+      if (!matches.length) return close();
+      matches.forEach(({ key, label, sub, category }, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.tabIndex = -1;
+        button.id = `${menu.id}-${index}`;
+        button.className = 'tag-ac-item';
+        if (category) button.classList.add(`tag-cat-${category}`);
+        button.setAttribute('role', 'option');
+        button.setAttribute('aria-selected', 'false');
+        button.textContent = label;
+        if (sub) {
+          const secondary = document.createElement('span');
+          secondary.className = 'tag-ac-sub';
+          secondary.textContent = sub;
+          button.appendChild(secondary);
+        }
+        button.addEventListener('mousedown', (event) => event.preventDefault());
+        button.addEventListener('click', () => {
+          const prefix = before.slice(0, match.index);
+          if (hashMode) {
+            inputEl.value = [prefix.trimEnd(), after.trimStart()].filter(Boolean).join(' ');
+            onPick?.(key);
+          } else {
+            const tags = parseTags(`${prefix}, ${key}`, { splitSpace }).join(', ');
+            inputEl.value = tags + ', ' + after.replace(/^[,，;；\s]+/, '');
+            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          close();
+        });
+        menu.appendChild(button);
+      });
+      menu.scrollTop = 0;
+      menu.classList.remove('is-hidden');
+      inputEl.setAttribute('aria-expanded', 'true');
+    };
+
+    inputEl.addEventListener('input', (event) => { if (!event.isComposing) refresh(); });
+    inputEl.addEventListener('compositionend', refresh);
+    inputEl.addEventListener('focus', () => { clearTimeout(blurTimer); refresh(); });
+    inputEl.addEventListener('blur', () => { blurTimer = setTimeout(close, 120); });
+    inputEl.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      const { key } = event;
+      const move = key === 'ArrowDown' || key === 'ArrowUp';
+      if (menu.classList.contains('is-hidden') && move) refresh();
+      if (menu.classList.contains('is-hidden') || (!move && key !== 'Enter' && key !== 'Escape')) return;
+      event.preventDefault();
+      if (key === 'Escape') {
+        event.stopPropagation();
+        close();
+      } else if (key === 'Enter') {
+        menu.children[Math.max(0, active)].click();
+      } else {
+        const items = menu.children;
+        const step = key === 'ArrowDown' ? 1 : -1;
+        active = active < 0 && step < 0 ? items.length - 1 : (active + step + items.length) % items.length;
+        for (let i = 0; i < items.length; i++) {
+          items[i].classList.toggle('is-active', i === active);
+          items[i].setAttribute('aria-selected', String(i === active));
+        }
+        inputEl.setAttribute('aria-activedescendant', items[active].id);
+        items[active].scrollIntoView({ block: 'nearest' });
+      }
+    });
+
+    return { close, refresh };
   }
 
   /**
@@ -440,7 +558,32 @@
     });
   }
 
+  /**
+   * 区分触摸与键盘输入模态：触摸交互时标记 is-touch-nav，键盘导航时恢复 is-keyboard-nav，
+   * 配合样式表在移动端隐藏按钮聚焦框，同时保留桌面与外接键盘的无障碍焦点提示。
+   */
+  function initInputModality() {
+    const root = document.documentElement;
+    if (!root || !root.classList) return;
+    const markTouch = () => {
+      root.classList.add('is-touch-nav');
+      root.classList.remove('is-keyboard-nav');
+    };
+    document.addEventListener('touchstart', markTouch, { passive: true, capture: true });
+    document.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'touch') markTouch();
+    }, { passive: true, capture: true });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Tab' || event.key === 'ArrowUp' || event.key === 'ArrowDown' ||
+          event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        root.classList.add('is-keyboard-nav');
+        root.classList.remove('is-touch-nav');
+      }
+    }, { passive: true, capture: true });
+  }
+
   let applySeedFn = null;
+  initInputModality();
   initRipple();
   initMonetSeeds();
   initCustomSelects();
@@ -448,7 +591,7 @@
   initGlobalModalEsc();
 
   window.UI = {
-    toast, fmtSize, debounce, fmtDate, parseTags, copyText, thumbImage, renderPager, enhanceSelect, syncModalScroll,
+    toast, fmtSize, debounce, fmtDate, parseTags, bindTagAutocomplete, copyText, thumbImage, renderPager, enhanceSelect, syncModalScroll,
     applySeed: (seed) => { if (applySeedFn) applySeedFn(seed); },
   };
 })();

@@ -1,6 +1,6 @@
 # 桜色図書館 · Sakura Library
 
-![Version](https://img.shields.io/badge/version-v1.4-b8326a?style=flat-square) ![Backend](https://img.shields.io/badge/backend-C%2B%2B20-00599C?style=flat-square) ![Frontend](https://img.shields.io/badge/frontend-Zero--Build%20HTML%2FCSS%2FJS-f7df1e?style=flat-square) ![Design](https://img.shields.io/badge/design-Material%20Design%203-6750a4?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f?style=flat-square) ![Live Demo](https://img.shields.io/badge/demo-akie.dpdns.org-1a73e8?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5-b8326a?style=flat-square) ![Backend](https://img.shields.io/badge/backend-C%2B%2B20-00599C?style=flat-square) ![Frontend](https://img.shields.io/badge/frontend-Zero--Build%20HTML%2FCSS%2FJS-f7df1e?style=flat-square) ![Design](https://img.shields.io/badge/design-Material%20Design%203-6750a4?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f?style=flat-square) ![Live Demo](https://img.shields.io/badge/demo-akie.dpdns.org-1a73e8?style=flat-square)
 
 A lightweight, self-hosted anime illustration gallery for individuals and small teams. Drop your image folders into `source-graph/` and get a private gallery with browsing, bilingual tag search, favorites, user submissions, and content category controls out of the box.
 
@@ -21,8 +21,8 @@ A lightweight, self-hosted anime illustration gallery for individuals and small 
 ## Features
 
 - **Visual Experience**: Material Design 3 frosted-glass UI with light/dark modes, 4 dynamic color themes, instant Chinese/English switching, real byte-level loading ring on the homepage, and an ambient-blur fullscreen lightbox.
-- **Folders as Tags**: Subfolder names inside `source-graph/` automatically become tags, paired with bilingual tag/alias search, include/exclude filters, and multi-mode sorting.
-- **Community & Content Controls**: Supports All Ages, R18, AI, and Coser categories (R18 and Coser unlock via daily rotating invite codes), favorites, history, user submissions, moderation workflow, and a full admin panel.
+- **Faceted Search & Series Mode**: Subfolder names inside `source-graph/` become tags by default (with configurable `noTagFolders` and `implies` rules), paired with persistent Tags/Folders switching, live faceted counts, orientation/resolution/`AND/OR` filters, and continuous series reading (`seriesFolders`).
+- **Community, Governance & Health Checks**: Supports All Ages, R18, AI, and Coser categories (R18 and Coser unlock via daily rotating invite codes), favorites, history, user submissions, moderation workflow, multi-work indexing (`extraFolders`), one-click archiving, Tier -1 local AI detection, reverse-lookup workbench, and 64-bit dHash deduplication.
 - **Zero-Bloat Architecture**: Single-binary C++20 server (no web framework or database server) + zero-build vanilla frontend, multi-width WebP/JPEG thumbnail pipeline, PBKDF2 password hashing, HMAC sessions, and CSRF protection.
 
 ## Quick Start

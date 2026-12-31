@@ -189,6 +189,11 @@
     <input type="search" id="searchInput" placeholder="搜索标签、目录或文件名" data-i18n-placeholder="gallery.searchPlaceholder" autocomplete="off">
   </div>
 
+  <div class="sidebar-mode-tabs" role="tablist">
+    <button type="button" class="sidebar-mode-tab is-active" id="sidebarTabTags" role="tab" aria-selected="true" data-i18n="gallery.tabTags">标签</button>
+    <button type="button" class="sidebar-mode-tab" id="sidebarTabFolders" role="tab" aria-selected="false" data-i18n="gallery.tabFolders">目录</button>
+  </div>
+
   <div class="field">
     <label for="sortSelect" class="sr-only" data-i18n="gallery.sortLabel">排序</label>
     <select id="sortSelect">
@@ -199,7 +204,29 @@
       <option value="size" data-i18n="gallery.sortSize">文件大小</option>
       <option value="largest" data-i18n="gallery.sortPixels">像素数</option>
       <option value="folder" data-i18n="gallery.sortFolder">目录</option>
+      <option value="likes" data-i18n="gallery.sortLikes">最多喜欢</option>
+      <option value="added" data-i18n="gallery.sortAdded">最新收录</option>
     </select>
+  </div>
+
+  <div class="sidebar-filters-grid">
+    <select id="orientationSelect" aria-label="画幅方向" data-i18n-aria-label="gallery.orientationLabel">
+      <option value="" data-i18n="gallery.orientationAll">全部方向</option>
+      <option value="landscape" data-i18n="gallery.orientationLandscape">横屏</option>
+      <option value="portrait" data-i18n="gallery.orientationPortrait">竖屏</option>
+      <option value="square" data-i18n="gallery.orientationSquare">方图</option>
+    </select>
+    <select id="minResSelect" aria-label="分辨率" data-i18n-aria-label="gallery.minResLabel">
+      <option value="" data-i18n="gallery.minResAll">全部分辨率</option>
+      <option value="2k">2K+</option>
+      <option value="4k">4K+</option>
+    </select>
+    <select id="tagSortSelect" aria-label="标签排序" data-i18n-aria-label="gallery.tagSortLabel">
+      <option value="count" data-i18n="gallery.tagSortCount">按热门</option>
+      <option value="name" data-i18n="gallery.tagSortName">按名称</option>
+    </select>
+    <button type="button" class="btn btn-sm sidebar-filter-btn" id="tagModeToggle" aria-pressed="false" data-i18n="gallery.tagModeAnd">AND</button>
+    <label class="check sidebar-liked-check"><input type="checkbox" id="likedOnlyToggle"><span data-i18n="gallery.likedOnly">仅看已收藏</span></label>
   </div>
 
   <div class="active-filters" id="activeFilters"></div>
@@ -697,7 +724,7 @@
         <span class="settings-card-icon" data-icon="info"></span>
         <div>
           <h3 data-i18n="settingsPage.siteInfoTitle">站点信息与帮助</h3>
-          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.4</p>
+          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.5</p>
         </div>
       </div>
       <div class="row-actions settings-info-actions">
@@ -801,6 +828,7 @@
             <option value="folder" data-i18n="admin.imagesSortFolder">按文件夹</option>
             <option value="name" data-i18n="admin.imagesSortName">按文件名</option>
             <option value="size" data-i18n="admin.imagesSortSize">按文件大小</option>
+            <option value="fewest_tags" data-i18n="admin.imagesSortFewestTags">标签最少</option>
           </select>
           <select id="adminPageSize" aria-label="每页数量" data-i18n-aria-label="admin.imagesPageSize">
             <option value="30" data-i18n="admin.imagesPageSize30">每页 30</option>
@@ -811,6 +839,21 @@
           <button class="btn btn-ghost" id="adminReload" data-i18n="admin.imagesReload">刷新</button>
         </div>
 
+        <div class="admin-inspect-bar">
+          <button class="btn btn-sm admin-chip" id="adminChipUntagged" type="button" aria-pressed="false" data-i18n="admin.filterUntagged">未打标</button>
+          <button class="btn btn-sm admin-chip" id="adminChipPending" type="button" aria-pressed="false" data-i18n="admin.filterPending">待分类</button>
+          <button class="btn btn-sm admin-chip" id="adminChipHidden" type="button" aria-pressed="false" data-i18n="admin.filterHidden">已隐藏</button>
+          <button class="btn btn-sm admin-chip" id="adminChipNoSource" type="button" aria-pressed="false" data-i18n="admin.filterNoSource">无出处</button>
+          <select id="adminRatingFilter" aria-label="分级" data-i18n-aria-label="admin.filterRating">
+            <option value="" data-i18n="admin.ratingAll">全部分级</option>
+            <option value="all_ages" data-i18n="admin.ratingAllAges">全年龄</option>
+            <option value="R18">R18</option>
+            <option value="AI">AI</option>
+            <option value="Coser">Coser</option>
+          </select>
+          <input id="adminTagFilter" type="search" autocomplete="off" placeholder="精确标签" data-i18n-placeholder="admin.filterTag" aria-label="精确标签" data-i18n-aria-label="admin.filterTag">
+          <input id="adminExcludeFilter" type="search" autocomplete="off" placeholder="排除标签" data-i18n-placeholder="admin.filterExclude" aria-label="排除标签" data-i18n-aria-label="admin.filterExclude">
+        </div>
         <p class="admin-filter-summary" id="adminFilterSummary" data-i18n="admin.imagesAll">全部图片</p>
 
         <div class="selection-bar glass" id="selectionBar">
@@ -868,6 +911,7 @@
             <label><span data-i18n="admin.autotagSaucenaoKey">SauceNAO 密钥</span> <input id="cfgSaucenaoKey" type="password" autocomplete="off"></label>
             <label><span data-i18n="admin.autotagPixivCookie">Pixiv Cookie</span> <input id="cfgPixivCookie" type="password" autocomplete="off"></label>
             <label><span data-i18n="admin.autotagWd14Url">WD14 服务地址</span> <input id="cfgWd14Url" type="url" autocomplete="off"></label>
+            <label><input id="cfgAutoApplyHighConf" type="checkbox"> <span data-i18n="admin.autotagAutoApplyHighConf">高置信全年龄自动采纳</span></label>
           </div>
           <div class="row">
             <button class="btn btn-primary btn-sm" id="btnSaveAutotagConfig" type="button" data-i18n="common.save">保存</button>
@@ -884,11 +928,26 @@
               <label><input type="checkbox" id="atQuickUntagged" checked> <span data-i18n="admin.atQuickUntagged">仅未打标</span></label>
               <label><input type="checkbox" id="atQuickIncludeRestricted"> <span data-i18n="admin.atQuickIncludeRestricted">含隐藏/分级</span></label>
               <select id="atQuickLimit" aria-label="单次溯源数量" data-i18n-aria-label="admin.atQuickLimit">
-                <option value="10">10</option>
-                <option value="20" selected>20</option>
-                <option value="50">50</option>
+                <option value="20">20</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="500">500</option>
+                <option value="1000">1000</option>
+                <option value="0" data-i18n="admin.atQuickLimitAll">全部待处理</option>
+              </select>
+              <select id="atQuickMode" aria-label="溯源模式" data-i18n-aria-label="admin.atQuickMode">
+                <option value="full" selected data-i18n="admin.atQuickModeFull">完整联网溯源</option>
+                <option value="fast" data-i18n="admin.atQuickModeFast">仅本地/Tier 0 极速</option>
               </select>
               <button class="btn btn-primary btn-sm" id="btnAtQuickStart" type="button" data-i18n="admin.atQuickStart">开始溯源</button>
+            </div>
+            <div class="autotag-folder-stats is-hidden" id="atFolderStats">
+              <div class="autotag-folder-stats-head">
+                <p class="admin-filter-summary" id="atFolderStatsSummary"></p>
+                <button class="btn btn-sm" id="btnAtFolderStatsToggle" type="button" data-i18n="admin.atFolderStatsShowAll">显示全部目录</button>
+              </div>
+              <div class="autotag-folder-chips" id="atFolderStatsList"></div>
             </div>
           </div>
 
@@ -903,6 +962,27 @@
                 <option value="failed" data-i18n="admin.autotagStatusFailed">失败</option>
                 <option value="applied" data-i18n="admin.autotagStatusApplied">已采纳</option>
                 <option value="rejected" data-i18n="admin.autotagStatusRejected">已拒绝</option>
+              </select>
+              <select id="autotagEngineFilter" aria-label="按引擎筛选" data-i18n-aria-label="admin.autotagEngineFilter">
+                <option value="" data-i18n="admin.autotagEngineAll">全部引擎</option>
+                <option value="local-ai">Local AI</option>
+                <option value="pixiv">Pixiv</option>
+                <option value="danbooru">Danbooru</option>
+                <option value="iqdb">IQDB</option>
+                <option value="ascii2d">ascii2d</option>
+                <option value="saucenao">SauceNAO</option>
+                <option value="wd14">WD14</option>
+              </select>
+              <select id="autotagMinSim" aria-label="最低相似度" data-i18n-aria-label="admin.autotagMinSim">
+                <option value="0" data-i18n="admin.autotagMinSimAll">不限相似度</option>
+                <option value="80">≥80%</option>
+                <option value="90">≥90%</option>
+                <option value="95">≥95%</option>
+              </select>
+              <select id="autotagPageSize" aria-label="每页显示数量" data-i18n-aria-label="admin.autotagPageSize">
+                <option value="24">24 / 页</option>
+                <option value="50" selected>50 / 页</option>
+                <option value="100">100 / 页</option>
               </select>
               <button class="btn btn-sm" id="btnAutotagReload" type="button" data-i18n="admin.imagesReload">刷新</button>
               <button class="btn btn-sm btn-primary" id="btnAutotagApplyAll" type="button" data-i18n="admin.autotagApplyAll">全部采纳</button>
@@ -922,6 +1002,7 @@
             </div>
             <p class="admin-filter-summary" id="autotagQueueSummary" data-i18n="admin.statusNotLoaded">尚未加载</p>
             <div class="autotag-grid" id="autotagQueueList"></div>
+            <div class="pager" id="autotagPager"></div>
           </div>
         </div>
 
@@ -932,6 +1013,7 @@
               <label><input type="checkbox" id="tagGovMissingOnly"> <span data-i18n="admin.tagGovMissingOnly">仅显示缺少翻译的标签</span></label>
               <button class="btn btn-sm" id="btnTagVocabSeed" type="button" data-i18n="admin.tagVocabSeed">导入内置词库</button>
               <button class="btn btn-sm" id="btnTagCleanupPlan" type="button" data-i18n="admin.tagCleanupPlan">检测脏标签</button>
+              <button class="btn btn-sm" id="btnBackfillImplies" type="button" data-i18n="admin.backfillImpliesBtn">按蕴含规则回填</button>
               <button class="btn btn-sm" id="btnTagGovReload" type="button" data-i18n="admin.imagesReload">刷新</button>
             </div>
             <div class="is-hidden" id="tagCleanupBox"><div class="review-list" id="tagCleanupList"></div></div>
@@ -944,6 +1026,13 @@
             <p class="admin-filter-summary" id="tagGovSummary" data-i18n="admin.statusNotLoaded">尚未加载</p>
             <div class="tag-gov-table" id="tagGovList"></div>
             <div class="pager" id="tagGovPager"></div>
+            <div class="admin-toolbar">
+              <strong data-i18n="admin.orgTitle">一键按作品整理</strong>
+              <input id="atOrgSource" type="text" list="folderOptions" autocomplete="off" placeholder="待整理的源目录" data-i18n-placeholder="admin.orgSourcePlaceholder" aria-label="待整理的源目录" data-i18n-aria-label="admin.orgSourcePlaceholder">
+              <button class="btn btn-sm" id="btnOrgPreview" type="button" data-i18n="admin.orgPreviewBtn">预览整理</button>
+              <button class="btn btn-sm btn-primary is-hidden" id="btnOrgExecute" type="button" data-i18n="admin.orgExecuteBtn">执行整理</button>
+            </div>
+            <div class="admin-org-preview is-hidden" id="atOrgPreviewBox"></div>
           </div>
         </div>
 
@@ -966,7 +1055,7 @@
             <label><span data-i18n="admin.siteName">站点名</span> <input type="text" id="setSiteName"></label>
             <label><span data-i18n="admin.siteNameEn">英文副标题</span> <input type="text" id="setSiteNameEn"></label>
             <label><span data-i18n="admin.siteTagline">首页标语</span> <input type="text" id="setTagline"></label>
-            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.4" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
+            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.5" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
             <label><span data-i18n="admin.sitePageSize">桌面每页图片数</span> <input type="number" id="setPageSize" min="12" max="200"></label>
           </div>
           <label class="check"><input type="checkbox" id="setHeroEnabled"> <span data-i18n="admin.siteHeroEnabled">首页显示随机主图</span></label>
@@ -1038,8 +1127,11 @@
             <summary data-i18n="admin.indexExcludeTitle">收录排除与空目录清理</summary>
             <div class="admin-collapse-body">
               <textarea id="setExclude" rows="3" placeholder="每行一个排除目录，保存后重新索引" data-i18n-placeholder="admin.indexExcludePlaceholder"></textarea>
+              <label for="setNoTagFolders" data-i18n="admin.noTagFoldersLabel">不派生标签的目录（每行一个）</label>
+              <textarea id="setNoTagFolders" rows="3" placeholder="待分类&#10;Pixiv&#10;新增上传" data-i18n-placeholder="admin.noTagFoldersPlaceholder"></textarea>
               <div class="row">
                 <button class="btn btn-sm" id="btnSaveIndexOptions" type="button" data-i18n="admin.indexScopeSave">保存收录范围</button>
+                <button class="btn btn-sm" id="btnStripNoTagFolders" type="button" data-i18n="admin.stripNoTagBtn">剥离历史目录标签</button>
                 <button class="btn btn-sm btn-danger" id="btnCleanEmpty" type="button" data-i18n="admin.indexCleanEmpty">清理空目录</button>
               </div>
             </div>
@@ -1113,6 +1205,14 @@
             <div class="admin-collapse-body">
               <button class="btn btn-sm" id="btnReconcile" type="button" data-i18n="admin.reconcileRun">立即对账</button>
               <div class="scan-box" id="reconcileBox"><span data-i18n="admin.reconcileInitial">尚未对账</span></div>
+              <div class="similar-panel">
+                <div class="row similar-toolbar">
+                  <label class="check" for="similarMaxDist"><span data-i18n="admin.similarMaxDistLabel">汉明距离阈值</span></label>
+                  <input type="number" id="similarMaxDist" min="0" max="16" value="8">
+                  <button class="btn btn-sm" id="btnSimilarScan" type="button" data-i18n="admin.similarScanBtn">扫描近似重复图</button>
+                </div>
+                <div class="similar-box" id="similarBox"></div>
+              </div>
             </div>
           </details>
 
@@ -1495,6 +1595,7 @@
   <div class="lb-stage" id="lbStage">
     <img id="lbImage" alt="">
   </div>
+  <div class="lb-series-info is-hidden" id="lbSeriesInfo" aria-live="polite"></div>
   <button class="lb-close lb-fab" id="lbClose" type="button" aria-label="关闭" data-i18n-aria-label="lightbox.close">
     <span data-icon="close"></span>
   </button>
@@ -1536,15 +1637,12 @@
   <div class="auth-card glass site-info-card">
     <h2 class="auth-title" id="siteInfoTitle" data-i18n="siteInfo.announcementTitle">站点公告</h2>
     <div class="site-info-body" id="siteInfoBody"></div>
-    <!-- TG 群二维码：只在「联系我们」里出现。图片是仓库里的固定文件
-         src/web/img/contact-qr.png（发布后是 wwwroot/img/contact-qr.png），
-         换码只需要替换那一个文件，前端不做任何改动。 -->
+    <!-- TG 群二维码：只在「联系我们」里出现；源文件位于 src/web/img/contact-qr.png，替换该文件即可换码。 -->
     <div class="site-info-qr is-hidden" id="siteInfoQr">
       <img id="siteInfoQrImg" src="/img/contact-qr.png" alt="Telegram 群二维码" loading="lazy" aria-label="Telegram 群二维码" data-i18n-aria-label="siteInfo.qrLabel">
       <p class="site-info-qr-hint" data-i18n="siteInfo.defaultContact">扫码入群获取邀请码。</p>
     </div>
-    <!-- 版本号与版权说明只在「站点公告」里出现（站长要求：不再另放一个地方）。
-        取值由 app.js 的 APP_VERSION 写入 #appVersion。 -->
+    <!-- 版本号与版权说明在「站点公告」内展示（设置页 #settingsVersion 也会写入版本号）；取值优先取服务端设置，缺省回落 app.js 的 APP_VERSION。 -->
     <p class="site-info-meta is-hidden" id="siteInfoMeta">
       <span id="appVersion" title="当前版本" data-i18n-title="siteInfo.versionTitle"></span>
       <span data-i18n="siteInfo.copyrightNotice">版权归原作者所有，侵权或不适宜内容可申请下架。</span>

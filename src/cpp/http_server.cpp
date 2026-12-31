@@ -35,6 +35,38 @@ namespace sakura::http {
 
 static constexpr size_t kMaxBodyBytes = 64ULL * 1024 * 1024;
 
+static bool is_valid_header_name(std::string_view name) {
+    if (name.empty()) return false;
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return c > 0x20 && c < 0x7F && c != ':';
+    });
+}
+
+static std::string strip_header_crlf(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (char c : value) {
+        if (c != '\r' && c != '\n' && c != '\0') out.push_back(c);
+    }
+    return out;
+}
+
+static std::string find_disposition_param(std::string_view line, std::string_view key) {
+    const std::string needle = std::string(key) + "=\"";
+    size_t search = 0;
+    while (search < line.size()) {
+        size_t pos = line.find(needle, search);
+        if (pos == std::string_view::npos) return {};
+        if (pos == 0 || line[pos - 1] == ';' || std::isspace(static_cast<unsigned char>(line[pos - 1]))) {
+            size_t start = pos + needle.size();
+            size_t end = line.find('"', start);
+            return end == std::string_view::npos ? std::string{} : std::string(line.substr(start, end - start));
+        }
+        search = pos + 1;
+    }
+    return {};
+}
+
 std::string url_decode(const std::string& s, bool plus_as_space) {
     std::string out;
     out.reserve(s.size());
@@ -101,7 +133,8 @@ std::string Request::cookie(const std::string& name) const {
 bool Request::parse_multipart(std::unordered_map<std::string, std::string>& fields,
                               std::vector<MultipartFile>& files) const {
     std::string ct = header("content-type");
-    auto bpos = ct.find("boundary=");
+    std::string low_ct = sakura::util::to_lower_ascii(ct);
+    auto bpos = low_ct.find("boundary=");
     if (bpos == std::string::npos) return false;
     bpos += 9;
     auto bend = std::min(ct.find(';', bpos), ct.size());
@@ -121,7 +154,7 @@ bool Request::parse_multipart(std::unordered_map<std::string, std::string>& fiel
         size_t next = body.find("\r\n" + delim, pos);
         if (next == std::string::npos) break;
         size_t hdr_end = body.find("\r\n\r\n", pos);
-        if (hdr_end == std::string::npos || hdr_end > next) {
+        if (hdr_end == std::string::npos || hdr_end + 4 > next) {
             pos = next + 2;
             continue;
         }
@@ -135,16 +168,10 @@ bool Request::parse_multipart(std::unordered_map<std::string, std::string>& fiel
             if (!line.empty() && line.back() == '\r') line.pop_back();
             std::string low = sakura::util::to_lower_ascii(line);
             if (low.rfind("content-disposition:", 0) == 0) {
-                auto np = line.find("name=\"");
-                if (np != std::string::npos) {
-                    auto ne = line.find('"', np + 6);
-                    if (ne != std::string::npos) name = line.substr(np + 6, ne - (np + 6));
-                }
-                auto fp = line.find("filename=\"");
-                if (fp != std::string::npos) {
-                    auto fe = line.find('"', fp + 10);
-                    if (fe != std::string::npos) filename = line.substr(fp + 10, fe - (fp + 10));
-                }
+                const auto parsed_name = find_disposition_param(line, "name");
+                if (!parsed_name.empty()) name = parsed_name;
+                const auto parsed_file = find_disposition_param(line, "filename");
+                if (!parsed_file.empty()) filename = parsed_file;
             } else if (low.rfind("content-type:", 0) == 0) {
                 part_ct = sakura::util::trim(std::string_view(line).substr(13));
             }
@@ -160,18 +187,21 @@ bool Request::parse_multipart(std::unordered_map<std::string, std::string>& fiel
 }
 
 void Response::set_header(const std::string& k, const std::string& v) {
+    if (!is_valid_header_name(k)) return;
+    std::string clean_v = strip_header_crlf(v);
     std::string lk = sakura::util::to_lower_ascii(k);
     for (auto& kv : headers) {
         if (sakura::util::to_lower_ascii(kv.first) == lk) {
-            kv.second = v;
+            kv.second = std::move(clean_v);
             return;
         }
     }
-    headers.emplace_back(k, v);
+    headers.emplace_back(k, std::move(clean_v));
 }
 
 void Response::add_header(const std::string& k, const std::string& v) {
-    headers.emplace_back(k, v);
+    if (!is_valid_header_name(k)) return;
+    headers.emplace_back(k, strip_header_crlf(v));
 }
 
 void Response::json(int code, const std::string& json_str) {
@@ -555,31 +585,65 @@ bool Server::handle_one_request(ConnState& conn) {
     std::string& buf = conn.buf;
     if (buf.capacity() < 8192) buf.reserve(8192);
     char chunk[8192];
+    const auto hdr_start = std::chrono::steady_clock::now();
 
     size_t hdr_end = buf.find("\r\n\r\n");
     while (hdr_end == std::string::npos) {
         auto n = recv_some(fd, chunk, sizeof(chunk));
         if (n <= 0) return false;
         buf.append(chunk, static_cast<size_t>(n));
-        if (buf.size() > 65536) return false;
+        if (buf.size() > 65536 || std::chrono::steady_clock::now() - hdr_start > std::chrono::seconds(15)) return false;
         hdr_end = buf.find("\r\n\r\n");
     }
 
     std::string head = buf.substr(0, hdr_end);
     buf.erase(0, hdr_end + 4);
 
+    auto send_bad_request = [&]() {
+        const char msg[] =
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request";
+        send_all(fd, msg, sizeof(msg) - 1);
+    };
+
+    // 严格按 CRLF 切分请求行与请求头，拒绝裸 LF/CR 防止代理与源站分歧引发请求走私。
+    std::vector<std::string_view> head_lines;
+    size_t line_pos = 0;
+    while (line_pos <= head.size()) {
+        size_t crlf = head.find("\r\n", line_pos);
+        std::string_view part = crlf == std::string::npos
+            ? std::string_view(head).substr(line_pos)
+            : std::string_view(head).substr(line_pos, crlf - line_pos);
+        if (part.find('\r') != std::string_view::npos || part.find('\n') != std::string_view::npos) {
+            send_bad_request();
+            return false;
+        }
+        head_lines.push_back(part);
+        if (crlf == std::string::npos) break;
+        line_pos = crlf + 2;
+    }
+    if (head_lines.empty()) {
+        send_bad_request();
+        return false;
+    }
+
     Request req;
     req.remote_ip = conn.remote_ip;
 
-    std::istringstream iss(head);
-    std::string req_line;
-    if (!std::getline(iss, req_line)) return false;
-    if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
-    std::string ver;
-    {
-        std::istringstream rl(req_line);
-        rl >> req.method >> req.raw_target >> ver;
-        if (req.method.empty() || req.raw_target.empty() || req.raw_target.size() > 4096) return false;
+    const std::string_view req_line = head_lines.front();
+    const size_t sp1 = req_line.find(' ');
+    const size_t sp2 = sp1 == std::string_view::npos ? std::string_view::npos : req_line.find(' ', sp1 + 1);
+    if (sp1 == std::string_view::npos || sp2 == std::string_view::npos ||
+        req_line.find(' ', sp2 + 1) != std::string_view::npos) {
+        send_bad_request();
+        return false;
+    }
+    req.method = std::string(req_line.substr(0, sp1));
+    req.raw_target = std::string(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
+    const std::string ver(req_line.substr(sp2 + 1));
+    if (req.method.empty() || req.raw_target.empty() || req.raw_target.size() > 4096 ||
+        (ver != "HTTP/1.1" && ver != "HTTP/1.0")) {
+        send_bad_request();
+        return false;
     }
 
     auto qpos = req.raw_target.find('?');
@@ -598,12 +662,6 @@ bool Server::handle_one_request(ConnState& conn) {
         }
     }
 
-    auto send_bad_request = [&]() {
-        const char msg[] =
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request";
-        send_all(fd, msg, sizeof(msg) - 1);
-    };
-
     // 拦截畸形控制字符与空字节注入，防止请求走私与路径截断攻击
     for (unsigned char ch : req.path) {
         if (ch < 0x20 || ch == 0x7F) {
@@ -612,17 +670,30 @@ bool Server::handle_one_request(ConnState& conn) {
         }
     }
 
-    std::string line;
     int header_count = 0;
     bool seen_content_length = false;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.size() > 8192 || ++header_count > 100) return false;
-        auto col = line.find(':');
-        if (col == std::string::npos) continue;
-        const std::string_view header(line);
-        std::string hkey = sakura::util::to_lower_ascii(sakura::util::trim(header.substr(0, col)));
+    for (size_t i = 1; i < head_lines.size(); ++i) {
+        const std::string_view header = head_lines[i];
+        if (header.size() > 8192 || ++header_count > 100) {
+            send_bad_request();
+            return false;
+        }
+        auto col = header.find(':');
+        if (col == std::string_view::npos) {
+            send_bad_request();
+            return false;
+        }
+        const std::string_view raw_key = header.substr(0, col);
+        if (!is_valid_header_name(raw_key)) {
+            send_bad_request();
+            return false;
+        }
+        std::string hkey = sakura::util::to_lower_ascii(std::string(raw_key));
         std::string hval = sakura::util::trim(header.substr(col + 1));
+        if (hkey == "transfer-encoding") {
+            send_bad_request();
+            return false;
+        }
         if (hkey == "content-length") {
             if (seen_content_length) {
                 send_bad_request();
@@ -642,13 +713,8 @@ bool Server::handle_one_request(ConnState& conn) {
             if (eq == std::string::npos) continue;
             const std::string_view cookie(kv);
             req.cookies[sakura::util::trim(cookie.substr(0, eq))] =
-                url_decode(sakura::util::trim(cookie.substr(eq + 1)));
+                url_decode(sakura::util::trim(cookie.substr(eq + 1)), false);
         }
-    }
-
-    if (!req.header("transfer-encoding").empty()) {
-        send_bad_request();
-        return false;
     }
     size_t content_len = 0;
     std::string cl = req.header("content-length");
@@ -671,14 +737,16 @@ bool Server::handle_one_request(ConnState& conn) {
         send_all(fd, hdr.data(), hdr.size());
         return false;
     }
+    const auto body_start = std::chrono::steady_clock::now();
     while (buf.size() < content_len) {
         auto n = recv_some(fd, chunk, sizeof(chunk));
-        if (n <= 0) return false;
+        if (n <= 0 || std::chrono::steady_clock::now() - body_start > std::chrono::seconds(120)) return false;
         buf.append(chunk, static_cast<size_t>(n));
     }
     if (content_len > 0) {
         req.body = buf.substr(0, content_len);
         buf.erase(0, content_len);
+        if (buf.empty() && buf.capacity() > 65536) std::string().swap(buf);
     }
 
     const auto conn_hdr = sakura::util::to_lower_ascii(req.header("connection"));
@@ -700,7 +768,7 @@ bool Server::handle_one_request(ConnState& conn) {
         resp.set_header("Vary", "CF-IPCountry");
         resp.set_header("X-Robots-Tag", "noindex, nofollow");
         keep_alive = false;
-    } else if (require_cf_ && conn.remote_ip != "127.0.0.1" && req.header("cf-ray").empty()) {
+    } else if (require_cf_ && !sakura::util::is_loopback_ip(conn.remote_ip) && req.header("cf-ray").empty()) {
         resp.text(403, "Direct origin access is forbidden. Please access via Cloudflare.", "text/plain; charset=utf-8");
         resp.set_header("Cache-Control", "no-store");
         keep_alive = false;
@@ -812,11 +880,12 @@ bool Server::handle_one_request(ConnState& conn) {
     auto append_headers = [&](std::string& out, std::uintmax_t content_length) {
         out.append("HTTP/1.1 ").append(std::to_string(resp.status)).append(" ")
             .append(status_reason(resp.status)).append("\r\n");
-        out.append("Content-Type: ").append(resp.content_type).append("\r\n");
+        out.append("Content-Type: ").append(strip_header_crlf(resp.content_type)).append("\r\n");
         out.append("Content-Length: ").append(std::to_string(content_length)).append("\r\n");
         out.append("Connection: ").append(keep_alive ? "keep-alive" : "close").append("\r\n");
         for (const auto& [name, value] : resp.headers) {
-            out.append(name).append(": ").append(value).append("\r\n");
+            if (!is_valid_header_name(name)) continue;
+            out.append(name).append(": ").append(strip_header_crlf(value)).append("\r\n");
         }
         out.append("\r\n");
     };

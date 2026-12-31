@@ -13,7 +13,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
   const toast = (m, k) => UI.toast(m, k);
 
   /** 开关顺序由服务端的 Rating.SwitchableTags 决定；本地这份只是首屏兜底。 */

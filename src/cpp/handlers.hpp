@@ -34,11 +34,18 @@ private:
     bool handle_media(const http::Request& req, http::Response& resp, const Identity& id);
     bool handle_visitor(const http::Request& req, http::Response& resp, const Identity& id);
     bool handle_user(const http::Request& req, http::Response& resp, const Identity& id);
+    bool handle_user_auth(const http::Request& req, http::Response& resp, const Identity& id);
+    bool handle_user_social(const http::Request& req, http::Response& resp, const Identity& id);
+    bool handle_user_account(const http::Request& req, http::Response& resp, const Identity& id);
+    bool handle_user_submissions(const http::Request& req, http::Response& resp, const Identity& id);
     bool require_community_access(http::Response& resp, const Identity& id);
     void issue_user_session(const http::Request& req, http::Response& resp, const std::string& signing_key,
                             const std::string& uid, const std::string& username, const std::string& email_disp,
                             bool email_verified, const std::string& created_utc, const std::string& salt);
     bool handle_admin(const http::Request& req, http::Response& resp, Identity& id);
+    bool handle_admin_auth_and_worker(const http::Request& req, http::Response& resp, Identity& id);
+    bool handle_admin_library_meta(const http::Request& req, http::Response& resp, const Identity& id);
+    bool handle_admin_site_and_users(const http::Request& req, http::Response& resp, const Identity& id);
     void handle_static(const http::Request& req, http::Response& resp, const Identity& id);
 
     struct LoginAttempts {

@@ -10,7 +10,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
   let announcementShown = false;
   let currentKind = '';
   // 自动弹出的公告被关掉后，本机不再为同一份公告自动弹第二次；站长改了公告文本就是新的一份，

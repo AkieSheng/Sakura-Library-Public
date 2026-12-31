@@ -16,6 +16,9 @@ struct ImageInfo {
 // 仅解析文件头快速获取宽高，避免全量解码
 ImageInfo probe_image(const std::string& path);
 
+bool compute_dhash64(const std::string& src_path, uint64_t& out_hash);
+int hamming_distance64(uint64_t a, uint64_t b);
+
 // 生成高质量优化渐进式 JPEG 缩略图（支持 JPEG / PNG / WebP / GIF / BMP 输入，自动保持宽高比与原子落盘）
 bool generate_thumbnail_jpeg(const std::string& src_path,
                              const std::string& dst_path,

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -105,7 +106,7 @@ inline json ip_risk_json(const sec::IpRiskInfo& r) {
 }
 
 inline void ok_json(http::Response& resp, const json& j, int code = 200) {
-    resp.json(code, j.dump());
+    resp.json(code, j.dump(-1, ' ', false, json::error_handler_t::replace));
     resp.set_header("Cache-Control", "no-store");
     resp.set_header("CDN-Cache-Control", "no-store");
     resp.set_header("Cloudflare-CDN-Cache-Control", "no-store");
@@ -114,10 +115,28 @@ inline void ok_json(http::Response& resp, const json& j, int code = 200) {
 inline void err_json(http::Response& resp, int code, const std::string& msg, bool need_login = false) {
     json j = {{"error", msg}};
     if (need_login) j["needLogin"] = true;
-    resp.json(code, j.dump());
+    resp.json(code, j.dump(-1, ' ', false, json::error_handler_t::replace));
     resp.set_header("Cache-Control", "no-store");
     resp.set_header("CDN-Cache-Control", "no-store");
     resp.set_header("Cloudflare-CDN-Cache-Control", "no-store");
+}
+
+inline bool reply_json(http::Response& resp, const json& j, int code = 200) {
+    ok_json(resp, j, code);
+    return true;
+}
+
+inline bool fail_json(http::Response& resp, int code, const std::string& msg, bool need_login = false) {
+    err_json(resp, code, msg, need_login);
+    return true;
+}
+
+inline bool is_direct_loopback(const http::Request& req) {
+    return sakura::util::is_loopback_ip(req.remote_ip) &&
+           req.header("cf-ray").empty() &&
+           req.header("forwarded").empty() &&
+           req.header("x-forwarded-for").empty() &&
+           req.header("cf-connecting-ip").empty();
 }
 
 inline std::string user_signing_key(const std::string& session_key) {
@@ -168,6 +187,62 @@ inline std::string normalize_bio(const std::string& raw) {
 
 inline json nullable_str(const std::string& s) {
     return s.empty() ? json(nullptr) : json(s);
+}
+
+inline std::string string_field(const json& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string{};
+}
+
+struct TemporaryFile {
+    std::filesystem::path path;
+    ~TemporaryFile() { sakura::util::remove_quiet(path); }
+};
+
+inline core::QueryParams parse_admin_filter(const core::json& filter) {
+    core::QueryParams qp;
+    qp.include_hidden = true;
+    qp.unrestricted_rating = true;
+    if (!filter.is_object()) return qp;
+
+    const auto read_string = [&](const char* key) -> std::string {
+        return string_field(filter, key);
+    };
+    const auto read_tags = [&](const char* key) -> std::vector<std::string> {
+        const auto value = filter.find(key);
+        if (value == filter.end()) return {};
+        if (value->is_string()) return core::split_tags(value->get<std::string>());
+        if (!value->is_array()) return {};
+
+        std::string raw;
+        for (const auto& tag : *value) {
+            if (!tag.is_string()) continue;
+            raw += tag.get_ref<const std::string&>();
+            raw += '\n';
+        }
+        return core::split_tags(raw);
+    };
+
+    qp.q = read_string("q");
+    qp.folder = read_string("folder");
+    qp.include_tags = read_tags("tag");
+    qp.exclude_tags = read_tags("exclude");
+    qp.only_untagged = filter.value("untagged", core::json(false)) == true;
+    qp.no_source = filter.value("noSource", core::json(false)) == true;
+    const auto visibility = read_string("visibility");
+    if (visibility == "hidden" || visibility == "public") qp.visibility_filter = visibility;
+    const auto rating_scope = read_string("ratingScope");
+    if (rating_scope == "all_ages" || rating_scope == "R18" || rating_scope == "AI" || rating_scope == "Coser") {
+        qp.rating_scope = rating_scope;
+    }
+    const auto orientation = read_string("orientation");
+    if (orientation == "landscape" || orientation == "portrait" || orientation == "square") {
+        qp.orientation = orientation;
+    }
+    const auto min_res = read_string("minRes");
+    if (min_res == "2k" || min_res == "4k") qp.min_res = min_res;
+    qp.tag_mode = read_string("tagMode") == "or" ? "or" : "and";
+    return qp;
 }
 
 } // namespace sakura::api

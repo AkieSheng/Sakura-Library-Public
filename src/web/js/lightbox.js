@@ -3,9 +3,13 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => window.I18n?.t(key, params) ?? key;
+  const t = (key, params, fallback = key) => {
+    const translated = I18n.t(key, params);
+    return translated === key ? fallback : (translated ?? fallback);
+  };
 
   let mode = 'list';
+  let seriesFolder = '';
   let items = [];
   let index = 0;
   let currentItem = null;
@@ -88,6 +92,14 @@
     }
   }
 
+  function syncSeriesInfo() {
+    const info = $('lbSeriesInfo');
+    if (!info) return;
+    const visible = mode === 'series' && items.length > 0;
+    info.classList.toggle('is-hidden', !visible);
+    info.textContent = visible ? `${seriesFolder} · ${index + 1} / ${items.length}` : '';
+  }
+
   function render(item) {
     if (!item) return;
     currentItem = item;
@@ -160,9 +172,10 @@
     }
 
     syncNavButtons();
+    syncSeriesInfo();
 
-    // 列表模式下预热相邻两张 160 档缩略图，翻页零等待；随机模式由 App.heroPool 负责预热。
-    if (mode === 'list' && items.length > 1) {
+    // 列表和合集模式预热相邻两张 160 档缩略图；随机模式由 App.heroPool 负责预热。
+    if ((mode === 'list' || mode === 'series') && items.length > 1) {
       [index + 1, index - 1].forEach((i) => {
         const neighbor = items[(i + items.length) % items.length];
         if (neighbor) { const pre = new Image(); pre.src = API.imageUrl(neighbor.id, 160); }
@@ -203,7 +216,7 @@
     UI.syncModalScroll();
   }
 
-  /** 打开图片详情弹层：展示文件名、所属目录、分辨率、文件体积、修改时间、喜欢数与标签。 */
+  /** 打开图片详情弹层：展示文件信息、喜欢数、画师、出处与标签。 */
   function openDetails(item) {
     const target = item || currentItem;
     if (!target) return;
@@ -223,6 +236,7 @@
       [t('lightbox.detailModified'), UI.fmtDate(target.modifiedUtc)],
       [t('lightbox.detailLikes'), String(target.likes ?? 0)],
     ];
+    if (target.artist) rows.push([t('lightbox.detailArtist'), target.artist]);
 
     body.textContent = '';
     rows.forEach(([label, val]) => {
@@ -233,6 +247,25 @@
       body.appendChild(dt);
       body.appendChild(dd);
     });
+
+    if (/^https?:\/\//i.test(target.sourceUrl || '')) {
+      const dt = document.createElement('dt');
+      dt.textContent = t('lightbox.detailSource');
+      const dd = document.createElement('dd');
+      const link = document.createElement('a');
+      link.href = target.sourceUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      if (target.pixivId) {
+        link.textContent = `Pixiv #${target.pixivId}`;
+      } else if (target.danbooruId) {
+        link.textContent = `Danbooru #${target.danbooruId}`;
+      } else {
+        link.textContent = t('lightbox.openSource');
+      }
+      dd.appendChild(link);
+      body.append(dt, dd);
+    }
 
     tagsEl.textContent = '';
     const tags = Array.isArray(target.tags) ? target.tags : [];
@@ -247,7 +280,9 @@
       tags.forEach((tag) => {
         const chip = document.createElement('span');
         chip.className = 'image-detail-chip';
-        chip.textContent = window.I18n ? window.I18n.tagLabel(tag) : tag;
+        const cat = I18n.tagCategory(tag);
+        if (cat) chip.classList.add(`tag-cat-${cat}`);
+        chip.textContent = I18n.tagLabel(tag);
         chipWrap.appendChild(chip);
       });
     } else {
@@ -314,6 +349,7 @@
 
     open(item, list, at) {
       mode = 'list';
+      seriesFolder = '';
       randomNav = null;
       items = Array.isArray(list) && list.length ? list : [item];
       index = Math.max(0, at === undefined ? items.findIndex((x) => x.id === item.id) : at);
@@ -326,11 +362,31 @@
       const item = nav && nav.getCurrent ? nav.getCurrent() : null;
       if (!item) return;
       mode = 'random';
+      seriesFolder = '';
       randomNav = nav;
       items = [];
       index = 0;
       showLightboxContainer();
       render(item);
+    },
+
+    async openSeries(folder) {
+      try {
+        const res = await API.series(folder);
+        if (!res?.items?.length) {
+          UI.toast(t('lightbox.seriesEmpty', {}, '合集暂无可查看图片'), 'err');
+          return;
+        }
+        mode = 'series';
+        seriesFolder = res.folder || folder;
+        randomNav = null;
+        items = res.items;
+        index = 0;
+        showLightboxContainer();
+        render(items[0]);
+      } catch (err) {
+        UI.toast(err.message || t('lightbox.seriesLoadFailed', {}, '合集加载失败'), 'err');
+      }
     },
 
     close() {
@@ -345,6 +401,9 @@
       if (ambient) ambient.style.backgroundImage = '';
       currentItem = null;
       randomNav = null;
+      if (mode === 'series') items = [];
+      seriesFolder = '';
+      syncSeriesInfo();
       UI.syncModalScroll();
       if (lastFocus && lastFocus.focus) lastFocus.focus();
     },

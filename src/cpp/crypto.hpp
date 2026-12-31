@@ -9,7 +9,7 @@ namespace sakura::crypto {
 
 constexpr int kDefaultPbkdf2Iterations = 210000;
 
-// 与 .NET PasswordHasher.cs 完全二进制兼容（PBKDF2-HMAC-SHA256，16B 盐，32B 密钥，Base64 编码）
+// 兼容既有的 PBKDF2-HMAC-SHA256 口令存储格式（16 字节随机盐、32 字节派生密钥、Base64 编码）
 std::pair<std::string, std::string> hash_password(const std::string& password,
                                                   int iterations = kDefaultPbkdf2Iterations);
 bool verify_password(const std::string& password,

@@ -3,7 +3,10 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params, fallback = key) => {
+    const message = I18n.t(key, params);
+    return message === key ? fallback : message;
+  };
   const toast = (m, k) => UI.toast(m, k);
 
   const state = {
@@ -17,6 +20,13 @@
     lastIndex: -1,
     query: '',
     folder: '',
+    untagged: false,
+    visibility: '',
+    ratingScope: '',
+    noSource: false,
+    tag: '',
+    exclude: '',
+    filterAll: false,
     // 默认排序是「最新修改」：管理面板最常见的动作是核对刚传上来／刚改过的那几张，
     // 以前默认按文件夹排，得先在长列表里找目录再往下翻。其他排序方式在工具栏里照旧可选。
     sort: 'newest',
@@ -29,6 +39,7 @@
   };
 
   const TAG_HISTORY_KEY = 'sakura.admin.recent-tags';
+  let adminImagesRequest = 0;
 
   // ---- 登录 ----
 
@@ -69,7 +80,7 @@
   /** 面板里「装了内容」的容器：退出登录时逐个清空。 */
   const ADMIN_LIST_IDS = [
     'adminGrid', 'adminPager', 'folderTable', 'bgList', 'trashList', 'movesBox', 'scanBox',
-    'reconcileBox', 'uploadReportBody', 'reviewUploads', 'reviewSuggestions', 'folderOptions',
+    'reconcileBox', 'similarBox', 'uploadReportBody', 'reviewUploads', 'reviewSuggestions', 'folderOptions',
     'reviewDeletions', 'reviewPermissions', 'syncLog', 'userTable',
     'tagGovList', 'autotagQueueList', 'tagBatchList', 'tagCleanupList', 'tagGovPager',
   ];
@@ -77,11 +88,13 @@
   /** 面板里的输入控件：退出登录时回到空值（滑块与下拉的默认项由 HTML 决定，不动）。 */
   const ADMIN_FIELD_IDS = [
     'adminSearch', 'tagInput', 'moveInput', 'reviewFolder', 'reviewRejectReason', 'setSiteName', 'setSiteNameEn',
+    'adminFolderFilter', 'adminRatingFilter', 'adminTagFilter', 'adminExcludeFilter',
     'setTagline', 'setPageSize', 'setExclude', 'userSearch', 'adminUploadFolder', 'adminUploadTags',
     'pwCurrent', 'pwNew', 'pwConfirm', 'moveExtraTags', 'setVersion', 'setAnnouncement', 'setContact',
     'setGuide', 'setTagRules', 'setUploadRules', 'setHeroEnabled',
     'tagGovSearch', 'tagGovMissingOnly', 'tagRenameFrom', 'tagRenameTo',
-    'atBatchR18', 'atBatchAI', 'atBatchCoser',
+    'atBatchR18', 'atBatchAI', 'atBatchCoser', 'setNoTagFolders',
+    'cfgSaucenaoKey', 'cfgPixivCookie', 'cfgWd14Url',
   ];
 
   /**
@@ -138,6 +151,8 @@
     Admin._site.clear();
 
     // 内存副本也要清：面板再次显示之前，任何渲染路径都不该还能拿到上一段会话的数据
+    adminImagesRequest++;
+    $('adminGrid').removeAttribute('aria-busy');
     state.overview = null;
     state.items = [];
     state.total = 0;
@@ -145,6 +160,17 @@
     state.pageCount = 1;
     state.trash = [];
     state.selected.clear();
+    state.lastIndex = -1;
+    state.query = '';
+    state.folder = '';
+    state.untagged = false;
+    state.visibility = '';
+    state.ratingScope = '';
+    state.noSource = false;
+    state.tag = '';
+    state.exclude = '';
+    state.filterAll = false;
+    updateFilterChips();
     state.tagCatalog = [];
     const tagQuick = $('tagQuick');
     if (tagQuick) tagQuick.classList.add('is-hidden');
@@ -279,13 +305,11 @@
     const selected = new Set(UI.parseTags(input.value).map((name) => name.toLowerCase()));
     const recent = recentTags();
     const catalog = state.tagCatalog.map((t) => t.name).filter(Boolean);
-    const picked = [];
-    for (const name of [...recent, ...catalog]) {
-      if (needle && !name.toLowerCase().includes(needle)) continue;
-      if (picked.some((x) => x.toLowerCase() === name.toLowerCase())) continue;
-      picked.push(name);
-      if (picked.length >= 16) break;
-    }
+    const names = [...recent, ...catalog];
+    const picked = needle
+      ? I18n.searchTagVocab(needle, names, 16)
+      : [...new Map(names.map((name) => [name.toLowerCase(), name])).values()]
+        .slice(0, 16).map((key) => ({ key, category: I18n.tagCategory(key) }));
 
     host.textContent = '';
     if (!picked.length) { host.classList.add('is-hidden'); return; }
@@ -293,16 +317,17 @@
     label.className = 'tag-quick-label';
     label.textContent = needle ? t('admin.tagQuickMatched') : (recent.length ? t('admin.tagQuickRecent') : t('admin.tagQuickExisting'));
     host.appendChild(label);
-    for (const name of picked) {
+    for (const { key, category } of picked) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.textContent = name;
-      const active = selected.has(name.toLowerCase());
+      btn.textContent = key;
+      if (category) btn.classList.add('tag-cat-' + category);
+      const active = selected.has(key.toLowerCase());
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       btn.addEventListener('mousedown', (event) => {
         event.preventDefault();
-        putTagIntoInput(name);
+        putTagIntoInput(key);
       });
       host.appendChild(btn);
     }
@@ -341,7 +366,6 @@
 
   function renderFolderOptions(folders) {
     const select = $('adminFolderFilter');
-    const current = select.value;
     select.textContent = '';
     const all = document.createElement('option');
     all.value = '';
@@ -361,7 +385,8 @@
       dl.value = f.name;
       datalist.appendChild(dl);
     });
-    select.value = current;
+    select.value = state.folder;
+    if (select.selectedIndex === -1) select.selectedIndex = 0;
 
     const quickFolder = $('atQuickFolder');
     if (quickFolder) {
@@ -371,11 +396,16 @@
       quickFolder.replaceChildren(allFolders, ...folders.map((f) => new Option(f.name, f.name)));
       quickFolder.value = currentFolder;
       if (quickFolder.selectedIndex === -1) quickFolder.selectedIndex = 0;
+      if (typeof Admin._autotag?.syncFolderSelect === 'function') Admin._autotag.syncFolderSelect();
     }
   }
 
-  /** 目录行右侧的两个操作：设为移动目标、切换访客可见。父目录行在它自己不含图片时不渲染这两个。 */
+  /** 目录行右侧的操作只用于实际含有图片的目录。 */
   function folderRowActions(row, folder) {
+    const actions = document.createElement('div');
+    Object.assign(actions.style, { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '.5rem' });
+    row.appendChild(actions);
+
     const use = document.createElement('button');
     use.type = 'button';
     use.className = 'btn btn-sm use';
@@ -384,7 +414,37 @@
       $('moveInput').value = folder.name;
       toast(t('admin.folderMoveTargetSet', { folder: folder.name }));
     });
-    row.appendChild(use);
+    actions.appendChild(use);
+
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'btn btn-sm';
+    rename.textContent = t('admin.folderRenameMerge', {}, '改名或合并');
+    rename.addEventListener('click', async () => {
+      const from = folder.name;
+      const target = window.prompt(t('admin.folderRenameMergePrompt', { from }, `请输入「${from}」的目标目录`), from)?.trim();
+      if (!target || target === from) return;
+      rename.disabled = true;
+      try {
+        const { count } = await API.renameMergeFolder(from, target, true);
+        if (!confirm(t('admin.folderRenameMergeConfirm', { from, to: target, count },
+          `将「${from}」改名或合并到「${target}」？共涉及 ${count} 张图片。`))) return;
+        const { failed } = await API.renameMergeFolder(from, target, false);
+        if (failed) toast(t('admin.folderRenameMergeFailed', { failed }, `有 ${failed} 张图片移动失败。`), 'err');
+        else toast(t('admin.folderRenameMergeSuccess', { from, to: target }, `已将「${from}」改名或合并到「${target}」。`), 'ok');
+        state.filterAll = false;
+        refreshCardStates();
+        updateSelectionUI();
+        await loadOverview();
+        await loadAdminImages();
+        notifyLibraryChanged('admin');
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        rename.disabled = false;
+      }
+    });
+    actions.appendChild(rename);
 
     const toggle = document.createElement('label');
     toggle.className = 'check';
@@ -409,14 +469,71 @@
     });
     toggle.appendChild(cb);
     toggle.append(document.createTextNode(t('admin.folderVisiblePublic')));
-    row.appendChild(toggle);
+    actions.appendChild(toggle);
+
+    const series = document.createElement('label');
+    series.className = 'check';
+    const seriesCheckbox = document.createElement('input');
+    seriesCheckbox.type = 'checkbox';
+    seriesCheckbox.checked = !!folder.isSeries;
+    seriesCheckbox.addEventListener('change', async () => {
+      const enabled = seriesCheckbox.checked;
+      seriesCheckbox.disabled = true;
+      try {
+        await API.setSeriesFolder(folder.name, enabled);
+        folder.isSeries = enabled;
+      } catch (err) {
+        seriesCheckbox.checked = !enabled;
+        toast(t('admin.folderSeriesFailed', { error: err.message }, `合集设置失败：${err.message}`), 'err');
+        return;
+      } finally {
+        seriesCheckbox.disabled = false;
+      }
+      toast(enabled
+        ? t('admin.folderSeriesEnabled', { folder: folder.name }, `已将「${folder.name}」设为合集。`)
+        : t('admin.folderSeriesDisabled', { folder: folder.name }, `已取消「${folder.name}」的合集设置。`), 'ok');
+      notifyLibraryChanged('admin');
+    });
+    series.append(seriesCheckbox, document.createTextNode(t('admin.folderSetSeries', {}, '设为合集')));
+    actions.appendChild(series);
+
+    const normalize = document.createElement('button');
+    normalize.type = 'button';
+    normalize.className = 'btn btn-sm';
+    normalize.textContent = t('admin.folderNormalizeNames', {}, '优化文件名');
+    normalize.addEventListener('click', async () => {
+      const input = window.prompt(t('admin.folderNormalizeNamesPrompt', { folder: folder.name },
+        `请输入「${folder.name}」的文件名前缀（可选，留空则使用补零的纯编号）。`), '');
+      if (input === null) return;
+      const prefix = input.trim();
+      normalize.disabled = true;
+      try {
+        const { willRename, changes } = await API.normalizeFolderNames(folder.name, prefix, true);
+        if (willRename === 0) {
+          toast(t('admin.folderNormalizeNamesNone', {}, '无需重命名'), 'ok');
+          return;
+        }
+        const sample = changes.slice(0, 5).map(({ from, to }) => `${from} -> ${to}`).join('\n');
+        if (!window.confirm(t('admin.folderNormalizeNamesConfirm', { count: willRename, sample },
+          `将重命名 ${willRename} 个文件。\n\n${sample}\n\n确认继续？`))) return;
+        const { renamed } = await API.normalizeFolderNames(folder.name, prefix, false);
+        toast(t('admin.folderNormalizeNamesSuccess', { count: renamed }, `已重命名 ${renamed} 个文件。`), 'ok');
+        await Promise.all([loadOverview(), loadAdminImages()]);
+        notifyLibraryChanged('admin');
+      } catch (err) {
+        toast(t('admin.folderNormalizeNamesFailed', { error: err.message }, `优化文件名失败：${err.message}`), 'err');
+      } finally {
+        normalize.disabled = false;
+      }
+    });
+    actions.appendChild(normalize);
   }
 
   /**
    * 目录表：两层目录折叠在父目录下，默认不展开 ——
    * 「目录列表里只出现父目录 A，要不要展开 A 由使用者自己决定」（管理单位仍是 A/B 这样的完整路径）。
    * 只有真正含图片的目录才会出现在服务端返回的列表里，所以父目录自己没有直属图片时，
-   * 那一行只是分组标题，不带「用作移动目标」与可见性开关。
+   * 那一行只是分组标题，不带目录操作。
    */
   function renderFolderTable(folders) {
     const host = $('folderTable');
@@ -493,20 +610,26 @@
 
   // ---- 图片网格 ----
 
+  function currentAdminFilter() {
+    const { query, folder, tag, exclude, untagged, visibility, ratingScope, noSource } = state;
+    return { q: query, folder, tag, exclude, untagged, visibility, ratingScope, noSource };
+  }
+
   async function loadAdminImages() {
+    const request = ++adminImagesRequest;
     const grid = $('adminGrid');
     grid.setAttribute('aria-busy', 'true');
     try {
       const data = await API.adminImages({
-        q: state.query,
-        folder: state.folder,           // 文件夹筛选交给服务端：必须在分页之前过滤
-        tag: '',
-        exclude: '',
+        ...currentAdminFilter(),
+        untagged: state.untagged ? 'true' : '',
+        noSource: state.noSource ? 'true' : '',
         sort: state.sort,
         page: state.page,
         pageSize: state.pageSize,
         seed: state.seed || (state.seed = Date.now()),
       });
+      if (request !== adminImagesRequest) return;
 
       // 服务端已按 folder 过滤，这里不要再做「只筛当前页」的前端过滤
       const items = data.items || [];
@@ -528,9 +651,9 @@
       updateSelectionUI();
       updateAdminSummary();
     } catch (err) {
-      toast(err.message, 'err');
+      if (request === adminImagesRequest) toast(err.message, 'err');
     } finally {
-      grid.removeAttribute('aria-busy');
+      if (request === adminImagesRequest) grid.removeAttribute('aria-busy');
     }
   }
 
@@ -541,6 +664,15 @@
     const parts = [];
     if (state.folder) parts.push(t('admin.filterFolder', { folder: state.folder }));
     if (state.query.trim()) parts.push(t('admin.filterQuery', { query: state.query.trim() }));
+    if (state.untagged) parts.push(t('admin.filterUntagged', {}, '未打标'));
+    if (state.visibility) parts.push(t(state.visibility === 'hidden' ? 'admin.folderVisibleAdminOnly' : 'admin.folderVisiblePublic'));
+    if (state.ratingScope) {
+      const rating = state.ratingScope === 'all_ages' ? t('admin.ratingAllAges') : state.ratingScope;
+      parts.push(t('admin.filterRating', { rating }, `分级「${rating}」`));
+    }
+    if (state.noSource) parts.push(t('admin.filterNoSource', {}, '无出处'));
+    if (state.tag) parts.push(t('admin.filterTag', { tag: state.tag }, `精确标签「${state.tag}」`));
+    if (state.exclude) parts.push(t('admin.filterExclude', { exclude: state.exclude }, `排除「${state.exclude}」`));
     const prefix = parts.length ? parts.join(' + ') + ': ' : t('admin.imagesAllPrefix');
     el.textContent = state.pageCount > 1
       ? t('admin.filterSummaryPaged', {
@@ -553,14 +685,32 @@
       : t('admin.filterSummary', { prefix, total: state.total });
   }
 
+  function updateFilterChips() {
+    $('adminChipUntagged')?.setAttribute('aria-pressed', state.untagged);
+    $('adminChipPending')?.setAttribute('aria-pressed', state.folder === '待分类');
+    $('adminChipHidden')?.setAttribute('aria-pressed', state.visibility === 'hidden');
+    $('adminChipNoSource')?.setAttribute('aria-pressed', state.noSource);
+  }
+
+  function applyAdminFilters() {
+    state.page = 1;
+    state.filterAll = false;
+    state.lastIndex = -1;
+    refreshCardStates();
+    updateSelectionUI();
+    updateFilterChips();
+    loadAdminImages();
+  }
+
   function adminCard(item, index) {
+    const selected = state.filterAll || state.selected.has(item.id);
     const el = document.createElement('figure');
     el.className = 'acard';
     el.style.aspectRatio = item.aspect || '1 / 1';
     el.dataset.id = item.id;
     el.tabIndex = 0;
     el.setAttribute('role', 'checkbox');
-    el.setAttribute('aria-checked', state.selected.has(item.id) ? 'true' : 'false');
+    el.setAttribute('aria-checked', selected ? 'true' : 'false');
     el.setAttribute('aria-label', item.name);
 
     const img = document.createElement('img');
@@ -570,11 +720,11 @@
     img.src = API.imageUrl(item.id, 240);
     el.appendChild(img);
 
-    if (state.selected.has(item.id)) el.classList.add('is-selected');
+    if (selected) el.classList.add('is-selected');
 
     const tick = document.createElement('span');
     tick.className = 'tick';
-    tick.textContent = state.selected.has(item.id) ? '✓' : '';
+    tick.textContent = selected ? '✓' : '';
     el.appendChild(tick);
 
     if (!item.visible) {
@@ -600,7 +750,12 @@
     el.appendChild(tags);
 
     const toggleSelect = (event) => {
-      if (event.shiftKey && state.lastIndex >= 0) {
+      if (state.filterAll) {
+        state.filterAll = false;
+        state.items.forEach((target) => {
+          if (target.id !== item.id) state.selected.add(target.id);
+        });
+      } else if (event.shiftKey && state.lastIndex >= 0) {
         const from = Math.min(state.lastIndex, index);
         const to = Math.max(state.lastIndex, index);
         const shouldSelect = !state.selected.has(item.id);
@@ -634,7 +789,7 @@
 
   function refreshCardStates() {
     document.querySelectorAll('#adminGrid .acard').forEach((el) => {
-      const on = state.selected.has(el.dataset.id);
+      const on = state.filterAll || state.selected.has(el.dataset.id);
       el.classList.toggle('is-selected', on);
       el.setAttribute('aria-checked', on ? 'true' : 'false');
       const tick = el.querySelector('.tick');
@@ -643,6 +798,10 @@
   }
 
   function updateSelectionUI() {
+    if (state.filterAll) {
+      $('selCount').textContent = t('admin.selectedAllFilterCount', { count: state.total }, `已选当前筛选全部 ${state.total} 张`);
+      return;
+    }
     const n = state.selected.size;
     $('selCount').textContent = n ? t('admin.selectedCount', { count: n }) : t('admin.imagesNoneSelected');
   }
@@ -650,13 +809,21 @@
   // ---- 批量操作 ----
 
   async function applyTagChange(ids, add, remove, visible) {
-    if (!ids.length) { toast(t('admin.selectImagesFirst'), 'err'); return; }
+    const filter = state.filterAll && !ids.length ? currentAdminFilter() : undefined;
+    if (!ids.length && !filter) { toast(t('admin.selectImagesFirst'), 'err'); return; }
+    if (filter && !confirm(t('admin.tagsFilterConfirm', { count: state.total },
+      `更新当前筛选的全部 ${state.total} 张图片的标签？`))) return;
     const err = $('adminError');
     const ok = $('adminOk');
     err.textContent = '';
     ok.textContent = '';
     try {
-      const res = await API.batchTags(ids, add, remove, visible);
+      const res = await API.batchTags(ids, add, remove, visible, filter);
+      if (filter) {
+        state.filterAll = false;
+        refreshCardStates();
+        updateSelectionUI();
+      }
       ok.textContent = t('admin.tagsUpdatedSummary', { changed: res.changed, requested: res.requested });
       toast(t('admin.tagsUpdatedToast', { changed: res.changed }), 'ok');
       await loadAdminImages();
@@ -684,24 +851,45 @@
     }
 
     $('selAllPage').addEventListener('click', () => {
+      state.filterAll = false;
       state.items.forEach((i) => state.selected.add(i.id));
       refreshCardStates();
       updateSelectionUI();
     });
 
     $('selNone').addEventListener('click', () => {
+      state.filterAll = false;
       state.selected.clear();
+      state.lastIndex = -1;
       refreshCardStates();
       updateSelectionUI();
     });
 
     $('selAllMatch').addEventListener('click', async () => {
+      if ($('adminGrid').hasAttribute('aria-busy')) return;
+      if (state.total > 2000) {
+        state.filterAll = true;
+        state.selected.clear();
+        state.lastIndex = -1;
+        refreshCardStates();
+        updateSelectionUI();
+        toast(t('admin.selectedAllFilterToast', { count: state.total },
+          `批量打标和移动将针对当前筛选的全部 ${state.total} 张图片。`), 'ok');
+        return;
+      }
+      state.filterAll = false;
+      refreshCardStates();
+      updateSelectionUI();
+      const request = adminImagesRequest;
       try {
-        // 上限 2000 是接口的 pageSize 上限；文件夹筛选同样由服务端处理
         const data = await API.adminImages({
-          q: state.query, folder: state.folder, sort: state.sort, page: 1, pageSize: 2000,
+          ...currentAdminFilter(),
+          untagged: state.untagged ? 'true' : '',
+          noSource: state.noSource ? 'true' : '',
+          sort: state.sort, page: 1, pageSize: 2000,
           seed: state.seed || (state.seed = Date.now()),
         });
+        if (request !== adminImagesRequest) return;
         const ids = (data.items || []).map((i) => i.id);
         ids.forEach((id) => state.selected.add(id));
         refreshCardStates();
@@ -725,15 +913,20 @@
     $('btnRemoveTag').addEventListener('click', async () => {
       const tags = UI.parseTags($('tagInput').value, { splitSpace: true });
       if (!tags.length) { toast(t('admin.enterTagToRemove'), 'err'); return; }
-      await applyTagChange([...state.selected], [], tags);
-      $('tagInput').value = '';
+      if (await applyTagChange([...state.selected], [], tags)) $('tagInput').value = '';
     });
 
     $('btnAutotagSelected').addEventListener('click', () => {
+      if (state.filterAll) {
+        const count = state.total;
+        const limit = Math.min(count, 2000);
+        if (!confirm(t('admin.autotagFilterConfirm', { count, limit },
+          `当前筛选匹配 ${count} 张图片，本次最多处理 ${limit} 张。加入自动打标队列？`))) return;
+        Admin._autotag?.enqueueFilter(currentAdminFilter(), limit);
+        return;
+      }
       if (!state.selected.size) {
-        const key = 'admin.imagesSelectFirst';
-        const message = t(key);
-        toast(message === key ? t('admin.selectImagesFirst') : message, 'err');
+        toast(t('admin.selectImagesFirst'), 'err');
         return;
       }
       if (Admin._autotag) Admin._autotag.enqueueSelected(Array.from(state.selected));
@@ -742,8 +935,9 @@
     $('btnMove').addEventListener('click', async () => {
       const target = $('moveInput').value.trim();
       if (!target) { toast(t('admin.enterTargetFolder'), 'err'); return; }
-      const ids = [...state.selected];
-      if (!ids.length) { toast(t('admin.selectImagesFirst'), 'err'); return; }
+      const filter = state.filterAll ? currentAdminFilter() : undefined;
+      const ids = filter ? [] : [...state.selected];
+      if (!ids.length && !filter) { toast(t('admin.selectImagesFirst'), 'err'); return; }
 
       const err = $('adminError');
       const ok = $('adminOk');
@@ -752,14 +946,14 @@
 
       const extra = UI.parseTags($('moveExtraTags').value, { splitSpace: true });
       const label = t('admin.moveConfirm', {
-        count: ids.length,
+        count: filter ? state.total : ids.length,
         target,
         extra: extra.length ? t('admin.moveConfirmExtra', { tags: extra.join(t('common.listSeparator')) }) : '',
       });
       if (!confirm(label)) return;
 
       try {
-        const res = await API.moveImages(ids, target, extra);
+        const res = await API.moveImages(ids, target, extra, filter);
         ok.textContent = t('admin.moveResultSummary', {
           moved: res.moved,
           failed: res.failed ? t('admin.moveResultFailedPart', { failed: res.failed }) : '',
@@ -770,6 +964,9 @@
         }
         toast(t('admin.moveToast', { moved: res.moved, target }), res.failed ? '' : 'ok');
         state.selected.clear();
+        state.filterAll = false;
+        refreshCardStates();
+        updateSelectionUI();
         $('moveExtraTags').value = '';
         await loadOverview();
         await loadAdminImages();
@@ -782,33 +979,65 @@
 
     $('adminReload').addEventListener('click', () => { loadAdminImages(); loadOverview(); });
     $('adminSearch').addEventListener('input', UI.debounce((event) => {
+      if (!state.logged || state.query === event.target.value) return;
       state.query = event.target.value;
-      state.page = 1;
       state.seed = Date.now();
-      loadAdminImages();
+      applyAdminFilters();
     }, 320));
-    $('adminFolderFilter').addEventListener('change', (event) => {
+    const folderFilter = $('adminFolderFilter');
+    folderFilter.addEventListener('change', (event) => {
+      if (state.folder === event.target.value) return;
       state.folder = event.target.value;
-      state.page = 1;
-      loadAdminImages();
+      applyAdminFilters();
     });
 
     // 搜索框输入文件夹名时同步下拉；清空下拉则同时清掉文件夹限定
     $('adminSearch').addEventListener('change', (event) => {
       const typed = (event.target.value || '').trim();
       if (!typed) return;
-      const match = Array.from($('adminFolderFilter').options)
+      const match = Array.from(folderFilter.options)
         .map((o) => o.value)
         .find((v) => v && v.toLowerCase() === typed.toLowerCase());
       if (match) {
-        $('adminFolderFilter').value = match;
+        folderFilter.value = match;
         state.folder = match;
         state.query = '';
         event.target.value = '';
-        state.page = 1;
-        loadAdminImages();
+        applyAdminFilters();
       }
     });
+
+    $('adminChipUntagged')?.addEventListener('click', () => {
+      state.untagged = !state.untagged;
+      applyAdminFilters();
+    });
+    $('adminChipPending')?.addEventListener('click', () => {
+      state.folder = state.folder === '待分类' ? '' : '待分类';
+      folderFilter.value = state.folder;
+      if (folderFilter.selectedIndex === -1) folderFilter.selectedIndex = 0;
+      applyAdminFilters();
+    });
+    $('adminChipHidden')?.addEventListener('click', () => {
+      state.visibility = state.visibility === 'hidden' ? '' : 'hidden';
+      applyAdminFilters();
+    });
+    $('adminChipNoSource')?.addEventListener('click', () => {
+      state.noSource = !state.noSource;
+      applyAdminFilters();
+    });
+    $('adminRatingFilter')?.addEventListener('change', (event) => {
+      state.ratingScope = event.target.value;
+      applyAdminFilters();
+    });
+    for (const [id, field] of [['adminTagFilter', 'tag'], ['adminExcludeFilter', 'exclude']]) {
+      $(id)?.addEventListener('input', UI.debounce((event) => {
+        const value = event.target.value.trim();
+        if (!state.logged || state[field] === value) return;
+        state[field] = value;
+        applyAdminFilters();
+      }, 320));
+    }
+    updateFilterChips();
 
     $('adminPageSize').addEventListener('change', (event) => {
       state.pageSize = parseInt(event.target.value, 10) || 60;
@@ -818,9 +1047,8 @@
 
     $('adminSort').addEventListener('change', (event) => {
       state.sort = event.target.value;
-      state.page = 1;
       state.seed = Date.now();
-      loadAdminImages();
+      applyAdminFilters();
     });
   }
 
@@ -944,6 +1172,13 @@
     }
 
     $('btnDelete').addEventListener('click', async () => {
+      if (state.filterAll && !state.selected.size) {
+        const message = I18n.locale === 'en-US'
+          ? 'Bulk deletion is unavailable for all filtered results. Select images page by page or use folder actions.'
+          : '全选筛选不支持直接批量删除，请改为逐页选择或使用按目录处理';
+        toast(message, 'err');
+        return;
+      }
       const ids = [...state.selected];
       if (!ids.length) { toast(t('admin.deleteSelectFirst'), 'err'); return; }
 
@@ -1205,7 +1440,9 @@
       try {
         state.settings = await API.settings();
         Admin._site.fillSiteForm(state.settings);
-      } catch (_) { /* 忽略 */ }
+      } catch (err) {
+        if (err?.status !== 401) console.warn('[admin] settings preload failed:', err);
+      }
 
       await trySession();
     },
@@ -1226,7 +1463,9 @@
       try {
         state.settings = await API.settings();
         Admin._site.fillSiteForm(state.settings);
-      } catch (_) { /* 忽略 */ }
+      } catch (err) {
+        if (err?.status !== 401) console.warn('[admin] settings preload failed:', err);
+      }
       await Admin._site.refreshReviewRules();
     },
   };

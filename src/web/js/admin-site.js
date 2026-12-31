@@ -5,8 +5,13 @@
   const Admin = window.Admin;
   const { state, loadOverview, loadAdminImages, notifyLibraryChanged } = Admin._core;
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
+  const t = (key, params) => I18n.t(key, params);
+  const tr = (key, params, fallback) => { const v = t(key, params); return !v || v === key ? fallback : v; };
   const toast = (m, k) => UI.toast(m, k);
+  let similarTimer = null;
+  let siteSession = 0;
+  let reconcileBusy = false;
+  let duplicateCleanup = false;
 
   // ---- 背景 ----
 
@@ -176,12 +181,13 @@
   async function refreshReviewRules() {
     try {
       const rules = await API.adminReviewRules();
-      reviewRulesFactory.tag = rules.tag || '';
-      reviewRulesFactory.upload = rules.upload || '';
       const tagCustom = (rules.tagCustom || '').trim();
       const uploadCustom = (rules.uploadCustom || '').trim();
-      $('setTagRules').value = tagCustom || reviewRulesFactory.tag;
-      $('setUploadRules').value = uploadCustom || reviewRulesFactory.upload;
+      // 优先使用服务端显式返回的出厂默认字段；旧服务端缺失该字段且已有自定义值时置空，避免把自定义文本误存为默认值。
+      reviewRulesFactory.tag = rules.tagDefault ?? (tagCustom ? '' : (rules.tag || ''));
+      reviewRulesFactory.upload = rules.uploadDefault ?? (uploadCustom ? '' : (rules.upload || ''));
+      $('setTagRules').value = tagCustom || rules.tag || reviewRulesFactory.tag;
+      $('setUploadRules').value = uploadCustom || rules.upload || reviewRulesFactory.upload;
       $('reviewRulesState').textContent = t('admin.reviewRulesState', {
         hash: rules.hash,
         granted: rules.granted,
@@ -189,7 +195,9 @@
         min: rules.minLength,
         max: rules.maxLength,
       });
-    } catch (_) { /* 忽略：面板其余部分照常可用 */ }
+    } catch (err) {
+      if (err?.status !== 401) console.warn('[admin-site] review rules refresh failed:', err);
+    }
   }
 
   function fillSiteForm(settings) {
@@ -245,9 +253,11 @@
       // 否则存站长改过的那一份。出厂文本是上一次 refreshReviewRules 读回来的当前生效值。
       const tag = $('setTagRules').value.replace(/\r\n/g, '\n').trim();
       const upload = $('setUploadRules').value.replace(/\r\n/g, '\n').trim();
+      const tagDefault = reviewRulesFactory.tag.trim();
+      const uploadDefault = reviewRulesFactory.upload.trim();
       await saveSettings({
-        tagRules: tag === reviewRulesFactory.tag.trim() ? '' : tag,
-        uploadRules: upload === reviewRulesFactory.upload.trim() ? '' : upload,
+        tagRules: tagDefault && tag === tagDefault ? '' : tag,
+        uploadRules: uploadDefault && upload === uploadDefault ? '' : upload,
       });
       // 保存之后重新读一次：确认人数会因为文本版本变化而归零，界面要立刻反映出来
       await refreshReviewRules();
@@ -288,9 +298,28 @@
 
     $('btnSaveIndexOptions').addEventListener('click', async () => {
       const exclude = $('setExclude').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const noTagFolders = $('setNoTagFolders')?.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       try {
-        await API.saveIndexOptions(exclude, 6);
+        await API.saveIndexOptions(exclude, 6, noTagFolders);
         toast(t('admin.indexOptionsSaved'), 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+
+    $('btnStripNoTagFolders')?.addEventListener('click', async () => {
+      try {
+        const r = await API.stripNoTagFolders(true);
+        if (r.affectedImages === 0) return toast(t('admin.stripNoTagNone'), 'ok');
+        if (!window.confirm(t('admin.stripNoTagConfirm', {
+          images: r.affectedImages,
+          count: r.removedCount,
+          tags: (r.tags || []).join(' / '),
+        }))) return;
+        const res = await API.stripNoTagFolders(false);
+        toast(t('admin.stripNoTagDone', { images: res.changed, count: res.removedCount }), 'ok');
+        await Promise.all([loadOverview(), loadAdminImages()]);
+        notifyLibraryChanged('admin');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -318,46 +347,341 @@
     $('btnReindex').addEventListener('click', () => runReindex());
     $('btnReindex2').addEventListener('click', () => runReindex());
     $('btnReconcile').addEventListener('click', () => runReconcile());
+    $('btnSimilarScan')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      const session = siteSession;
+      stopSimilarPoll();
+      button.disabled = true;
+      try {
+        const maxDist = $('similarMaxDist')?.value;
+        await API.similarScan(maxDist ? Number(maxDist) : 8);
+        if (session === siteSession) startSimilarPoll();
+      } catch (err) {
+        if (session !== siteSession) return;
+        button.disabled = false;
+        toast(tr('admin.similarScanFailed', { error: err.message }, `近似图扫描失败：${err.message}`), 'err');
+      }
+    });
     $('btnMoves').addEventListener('click', () => loadMoves());
     $('detailsBackground')?.addEventListener('toggle', (e) => { if (e.target.open && state.logged) loadBackgrounds(); });
     $('detailsScan')?.addEventListener('toggle', (e) => { if (e.target.open && state.logged) startScanWatch(); });
-    $('detailsReconcile')?.addEventListener('toggle', (e) => { if (e.target.open && state.logged) runReconcile(); });
+    $('detailsReconcile')?.addEventListener('toggle', (e) => {
+      if (!e.target.open || !state.logged) return;
+      runReconcile();
+      const box = $('similarBox');
+      if (box && !box.hasChildNodes() && similarTimer === null && !$('btnSimilarScan')?.disabled) startSimilarPoll();
+    });
     $('detailsMoves')?.addEventListener('toggle', (e) => { if (e.target.open && state.logged) loadMoves(); });
   }
 
-  /** 索引对账：回答「我移的那张还在不在 / 有没有丢文件」 */
+  function detailNode(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function detailGrid(className) {
+    return detailNode('div', undefined, className);
+  }
+
+  function detailCard(tag = 'div', className = 'reconcile-card') {
+    return detailNode(tag, undefined, className);
+  }
+
+  function detailButton(text) {
+    const button = detailNode('button', text, 'btn btn-sm');
+    button.type = 'button';
+    return button;
+  }
+
+  function thumbnail(url, name, className = 'reconcile-thumb') {
+    const img = detailNode('img', undefined, className);
+    img.alt = name;
+    img.loading = 'lazy';
+    img.src = url;
+    return img;
+  }
+
+  function resolution(w, h) {
+    return tr('admin.libraryImageDimensions', { w, h }, `${w} × ${h}`);
+  }
+
+  function stopSimilarPoll() {
+    clearInterval(similarTimer);
+    similarTimer = null;
+  }
+
+  function startSimilarPoll() {
+    stopSimilarPoll();
+    const session = siteSession;
+    let timer = null;
+    let pending = false;
+    const isCurrent = () => session === siteSession && timer === similarTimer;
+    const tick = async () => {
+      if (pending || !isCurrent()) return;
+      pending = true;
+      try {
+        const status = await API.similarStatus();
+        if (!isCurrent()) return;
+        renderSimilarStatus(status);
+        if (!status.running) stopSimilarPoll();
+      } catch (err) {
+        if (!isCurrent()) return;
+        renderSimilarStatus({ error: err.message });
+        stopSimilarPoll();
+      } finally {
+        pending = false;
+      }
+    };
+    tick();
+    timer = similarTimer = setInterval(tick, 1500);
+  }
+
+  function renderSimilarStatus(status) {
+    const box = $('similarBox');
+    if (!box) return;
+    const button = $('btnSimilarScan');
+    if (button) button.disabled = !!status.running;
+    box.textContent = '';
+
+    if (status.running) {
+      const current = status.current || 0;
+      const total = status.total || 0;
+      const message = t('admin.similarProgress', { current, total });
+      const progress = detailNode('progress');
+      progress.setAttribute('aria-label', message);
+      if (total > 0) {
+        progress.max = total;
+        progress.value = current;
+      }
+      box.append(detailNode('div', message), progress);
+      return;
+    }
+    if (status.error) {
+      box.textContent = t('admin.similarStatusFailed', { error: status.error });
+      return;
+    }
+    if (!status.groups?.length) {
+      if (status.finishedUtc) box.textContent = t('admin.similarEmpty');
+      return;
+    }
+
+    const body = detailGrid('reconcile-body');
+    const summary = detailNode('div', t('admin.similarSummary', { count: status.groups.length }));
+    const cards = detailGrid('reconcile-body');
+    const session = siteSession;
+    status.groups.forEach((group, idx) => {
+      const card = detailCard('article', 'similar-group');
+      const items = detailGrid('similar-items');
+      for (const item of group.items) {
+        const entry = detailCard('label', 'similar-item');
+        const radio = detailNode('input');
+        radio.type = 'radio';
+        radio.name = `similar-keep-${idx}`;
+        radio.value = item.id;
+        radio.checked = item.id === group.bestId;
+        entry.append(thumbnail(item.thumb, item.name, 'similar-thumb'), radio, detailNode('strong', item.name),
+          detailNode('div', item.folder || tr('admin.libraryRootFolder', {}, '根目录'), 'muted'),
+          detailNode('div', `${item.w}×${item.h} · ${UI.fmtSize(item.size)}`),
+          detailNode('div', `${t('admin.similarLikes', { count: item.likes || 0 })} · ${t('admin.similarDistance', { distance: item.distance ?? 0 })}`));
+        if (item.tags?.length) entry.append(detailNode('div', item.tags.slice(0, 6).join(' · '), 'muted'));
+        items.append(entry);
+      }
+      const merge = detailButton(t('admin.similarMerge'));
+      merge.addEventListener('click', async () => {
+        const selected = items.querySelector('input:checked');
+        if (!selected || session !== siteSession) return;
+        const keepId = selected.value;
+        const dropIds = Array.from(items.querySelectorAll('input:not(:checked)'), (radio) => radio.value);
+        if (!dropIds.length || !window.confirm(t('admin.similarMergeConfirm', { count: dropIds.length }))) return;
+        merge.disabled = true;
+        let result;
+        try {
+          result = await API.similarMerge(keepId, dropIds);
+        } catch (err) {
+          if (session !== siteSession) return;
+          toast(t('admin.similarMergeFailed', { error: err.message }), 'err');
+          merge.disabled = false;
+          return;
+        }
+        if (session !== siteSession) return;
+
+        if (result.ok === false) {
+          const removed = new Set(result.removedIds);
+          for (const radio of items.querySelectorAll('input')) {
+            if (removed.has(radio.value)) radio.closest('.similar-item').remove();
+          }
+          selected.checked = true;
+          const error = result.errors?.[0]?.error || t('admin.similarMergeRemaining', { count: result.failed });
+          toast(t('admin.similarMergeFailed', { error }), 'err');
+          merge.disabled = false;
+        } else {
+          toast(t('admin.similarMergeDone'), 'ok');
+          card.remove();
+          summary.textContent = t('admin.similarSummary', { count: cards.childElementCount });
+        }
+        await Promise.all([loadOverview(), loadAdminImages()]);
+        if (session === siteSession) notifyLibraryChanged('admin');
+      });
+      card.append(items, merge);
+      cards.append(card);
+    });
+    body.append(summary, cards);
+    box.append(body);
+  }
+
+  function appendPaths(section, paths, count) {
+    const list = detailNode('ul');
+    const visible = paths.slice(0, 30);
+    for (const path of visible) list.append(detailNode('li', path));
+    section.append(list);
+    if (count > visible.length) {
+      const remaining = count - visible.length;
+      section.append(detailNode('div', tr('admin.reconcileMoreUnlisted', { count: remaining },
+        `另有 ${remaining} 个文件未列出。`), 'muted'));
+    }
+  }
+
   async function runReconcile() {
     const box = $('reconcileBox');
-    box.textContent = t('admin.reconciling');
+    if (!box || reconcileBusy || duplicateCleanup) return;
+    const session = siteSession;
+    reconcileBusy = true;
+    box.textContent = tr('admin.reconciling', {}, '正在体检图库…');
     try {
       const r = await API.reconcile();
-      const lines = [];
-      lines.push(t('admin.reconcileCounts', { indexed: r.indexedCount, disk: r.diskCount }));
-      lines.push(t('admin.reconcileMissingCount', { count: r.missingOnDiskCount }));
-      lines.push(t('admin.reconcileUnindexedCount', { count: r.notIndexedCount }));
-      lines.push(r.healthy ? t('admin.reconcileHealthy') : t('admin.reconcileMismatch'));
-      lines.push(t('admin.reconcileHintLine', { hint: r.hint }));
-      lines.push('');
-      if (r.missingOnDiskCount > 0) {
-        lines.push(t('admin.reconcileMissingHeader'));
-        r.missingOnDisk.slice(0, 20).forEach((p) => lines.push('  - ' + p));
-        lines.push('');
-      }
-      if (r.notIndexedCount > 0) {
-        lines.push(t('admin.reconcileExtraHeader'));
-        (r.duplicates || []).slice(0, 25).forEach((d) => {
-          lines.push(`  + ${d.diskPath}`);
-          lines.push(`      ${d.reason}${d.sameContentAs ? t('admin.reconcileSameAs', { path: d.sameContentAs }) : ''}`);
-        });
-        if ((r.duplicates || []).length < r.notIndexedCount) {
-          lines.push(t('admin.reconcileMoreUnlisted', { count: r.notIndexedCount - (r.duplicates || []).length }));
-        }
-      }
-      box.textContent = lines.join('\n');
-      toast(r.healthy ? t('admin.reconcileHealthyToast') : t('admin.reconcileMismatchToast'), r.healthy ? 'ok' : '');
+      if (session !== siteSession) return;
+      renderReconcile(box, r);
+      toast(r.healthy
+        ? tr('admin.reconcileHealthyToast', {}, '图库体检通过')
+        : tr('admin.reconcileMismatchToast', {}, '发现异常，请查看体检详情'), r.healthy ? 'ok' : '');
     } catch (err) {
-      box.textContent = t('admin.reconcileFailed', { error: err.message });
-      toast(err.message, 'err');
+      if (session !== siteSession) return;
+      box.textContent = tr('admin.reconcileFailed', { error: err.message }, `图库体检失败：${err.message}`);
+      toast(box.textContent, 'err');
+    } finally {
+      if (session === siteSession) reconcileBusy = false;
+    }
+  }
+
+  function renderReconcile(box, report) {
+    const { missingOnDisk = [], brokenImages = [], duplicates = [], unindexed = [] } = report;
+    const duplicateCount = report.duplicateCount ?? duplicates.length;
+    const unindexedCount = report.unindexedCount ?? unindexed.length;
+    const body = detailGrid('reconcile-body');
+
+    const summary = detailGrid('reconcile-summary');
+    const metrics = [
+      [tr('admin.reconcileMetricIndexed', {}, '已索引'), report.indexedCount],
+      [tr('admin.reconcileMetricDisk', {}, '磁盘文件'), report.diskCount],
+      [tr('admin.reconcileMetricMissing', {}, '缺失'), report.missingOnDiskCount],
+      [tr('admin.reconcileMetricUnindexed', {}, '未索引'), unindexedCount],
+      [tr('admin.reconcileMetricDuplicates', {}, '精确重复'), duplicateCount],
+      [tr('admin.reconcileMetricBroken', {}, '破损图'), report.brokenImagesCount ?? brokenImages.length],
+    ];
+    for (const [label, count] of metrics) {
+      const metric = detailCard('div', 'reconcile-metric');
+      metric.append(detailNode('strong', count), detailNode('span', label));
+      summary.append(metric);
+    }
+    const health = detailNode('span', report.healthy
+      ? tr('admin.reconcileHealthGood', {}, '健康')
+      : tr('admin.reconcileHealthIssues', {}, '发现异常'),
+    report.healthy ? 'user-badge user-badge-ok' : 'user-badge');
+    const header = detailCard('div', 'reconcile-card reconcile-header');
+    header.append(health, summary);
+    if (duplicates.length) {
+      const clean = detailButton(tr('admin.reconcileCleanDuplicates', {}, '一键清理全部精确重复副本'));
+      clean.addEventListener('click', () => cleanDiskDuplicates(clean, duplicates, duplicateCount));
+      header.append(clean);
+    }
+    body.append(header);
+
+    if (missingOnDisk.length) {
+      const section = detailCard('section', 'reconcile-card reconcile-section');
+      section.append(detailNode('h4', tr('admin.reconcileMissingHeader', {}, '缺失文件')));
+      appendPaths(section, missingOnDisk, report.missingOnDiskCount);
+      body.append(section);
+    }
+    if (brokenImages.length) {
+      const section = detailCard('section', 'reconcile-card reconcile-section');
+      const grid = detailGrid('reconcile-grid');
+      for (const image of brokenImages) {
+        const card = detailCard('article');
+        const folder = image.folder || tr('admin.libraryRootFolder', {}, '根目录');
+        card.append(thumbnail(image.thumb, image.name), detailNode('strong', image.name),
+          detailNode('div', folder, 'muted'),
+          detailNode('div', `${resolution(image.w, image.h)} · ${UI.fmtSize(image.size)}`));
+        grid.append(card);
+      }
+      section.append(detailNode('h4', tr('admin.reconcileBrokenHeader', {}, '破损图片')), grid);
+      body.append(section);
+    }
+    if (duplicates.length) {
+      const section = detailCard('section', 'reconcile-card reconcile-section');
+      section.append(detailNode('h4', tr('admin.reconcileDuplicatesHeader', {}, '精确重复副本')));
+      for (const copy of duplicates) {
+        const row = detailGrid('reconcile-grid reconcile-grid-wide');
+        const indexed = detailCard();
+        indexed.append(detailNode('strong', tr('admin.reconcileIndexedOriginal', {}, '已索引原图')),
+          thumbnail(copy.indexedThumb, copy.indexedName), detailNode('div', copy.sameContentAs),
+          detailNode('div', `${resolution(copy.indexedW, copy.indexedH)} · ${UI.fmtSize(copy.indexedSize)}`, 'muted'));
+        const disk = detailCard();
+        disk.append(detailNode('strong', tr('admin.reconcileDiskCopy', {}, '磁盘重复副本')),
+          thumbnail(copy.indexedThumb, copy.diskPath), detailNode('div', copy.diskPath),
+          detailNode('div', UI.fmtSize(copy.diskSize), 'muted'));
+        row.append(indexed, disk);
+        section.append(row);
+      }
+      body.append(section);
+    }
+    if (unindexed.length) {
+      const section = detailCard('section', 'reconcile-card reconcile-section');
+      section.append(detailNode('h4', tr('admin.reconcileExtraHeader', {}, '未索引文件')));
+      appendPaths(section, unindexed.map(({ diskPath }) => diskPath), unindexedCount);
+      section.append(detailNode('p', tr('admin.reconcileUnindexedHint', {}, '请重新索引，将这些新文件加入图库。'), 'muted'));
+      body.append(section);
+    }
+    box.replaceChildren(body);
+  }
+
+  async function cleanDiskDuplicates(button, duplicates, count) {
+    if (duplicateCleanup || reconcileBusy) return;
+    if (!window.confirm(tr('admin.reconcileCleanDuplicatesConfirm', { count },
+      `将最多 ${count} 个精确重复副本移入回收站，确认继续？`))) return;
+    const session = siteSession;
+    duplicateCleanup = true;
+    button.disabled = true;
+    let deleted = 0;
+    try {
+      let paths = duplicates.map(({ diskPath }) => diskPath);
+      while (paths.length && deleted < count) {
+        const result = await API.deleteDiskDuplicates(paths.slice(0, count - deleted));
+        if (session !== siteSession) return;
+        deleted += result.deleted;
+        if (result.failed || !result.deleted) {
+          const failed = result.failed || paths.length;
+          toast(tr('admin.reconcileCleanDuplicatesPartial', { deleted, failed },
+            `已清理 ${deleted} 个精确重复副本，${failed} 个清理失败。`), 'err');
+          return;
+        }
+        if (deleted >= count) break;
+        const report = await API.reconcile();
+        if (session !== siteSession) return;
+        paths = report.duplicates.map(({ diskPath }) => diskPath);
+      }
+      toast(tr('admin.reconcileCleanDuplicatesDone', { count: deleted },
+        `已清理 ${deleted} 个精确重复副本。`), 'ok');
+    } catch (err) {
+      if (session === siteSession) toast(tr('admin.reconcileCleanDuplicatesFailed', { error: err.message },
+        `清理精确重复副本失败：${err.message}`), 'err');
+    } finally {
+      if (session === siteSession) {
+        duplicateCleanup = false;
+        button.disabled = false;
+        await runReconcile();
+      }
     }
   }
 
@@ -376,7 +700,7 @@
         t('admin.movesCountLine', { total: r.total, shown: r.entries.length }),
         '',
       ];
-      const locale = window.I18n ? window.I18n.locale : 'zh-CN';
+      const locale = I18n.locale;
       r.entries.forEach((e) => {
         const ts = new Date(e.atUtc).toLocaleString(locale);
         lines.push(`[${ts}] ${e.fileName}${e.renamed ? t('admin.movesRenamed') : ''}`);
@@ -399,7 +723,11 @@
     try {
       const data = await API.indexOptions();
       $('setExclude').value = (data.exclude || []).join('\n');
-    } catch (_) { /* 未登录时忽略 */ }
+      const noTagFolders = $('setNoTagFolders');
+      if (noTagFolders && Array.isArray(data.noTagFolders)) noTagFolders.value = data.noTagFolders.join('\n');
+    } catch (err) {
+      if (err?.status !== 401) console.warn('[admin-site] index options load failed:', err);
+    }
   }
 
   async function runReindex(forceFull) {
@@ -414,9 +742,11 @@
 
   function startScanWatch() {
     stopScanWatch();
+    let timer = null;
     const tick = async () => {
       try {
         const status = await API.reindexStatus();
+        if (timer !== null && state.scanTimer !== timer) return;
         const box = $('scanBox');
         box.textContent =
           t('admin.scanPhaseLine', {
@@ -448,10 +778,15 @@
           toast(t('admin.reindexDone'), 'ok');
         }
         state.scanWasRunning = status.running;
-      } catch (_) { /* 未登录时忽略 */ }
+      } catch (err) {
+        if (timer !== null && state.scanTimer !== timer) return;
+        if (err?.status === 401) stopScanWatch();
+        else console.warn('[admin-site] reindex status poll failed:', err);
+      }
     };
+    timer = setInterval(tick, 1500);
+    state.scanTimer = timer;
     tick();
-    state.scanTimer = setInterval(tick, 1500);
   }
 
   function stopScanWatch() {
@@ -790,6 +1125,14 @@
     },
 
     clear() {
+      ++siteSession;
+      stopSimilarPoll();
+      reconcileBusy = false;
+      duplicateCleanup = false;
+      const similarBox = $('similarBox');
+      if (similarBox) similarBox.textContent = '';
+      const similarButton = $('btnSimilarScan');
+      if (similarButton) similarButton.disabled = false;
       const bg = $('bgPreview');
       if (bg) bg.style.backgroundImage = '';
       state.settings = null;

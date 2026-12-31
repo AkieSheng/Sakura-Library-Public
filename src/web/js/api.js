@@ -121,11 +121,12 @@
 
     // ---- 访客 ----
     settings: () => request('/api/visitor/settings'),
-    tags: (q) => request('/api/visitor/tags' + qs({ q })),
+    tags: (q, params) => request('/api/visitor/tags' + qs(Object.assign({ q }, params))),
     tagVocab: () => request('/api/visitor/tag-vocab'),
     /** 目录列表 + 每个目录能筛出多少张图（左侧检索时与标签一起列出，只列真实存在且有图的）。 */
     folders: () => request('/api/visitor/folders'),
     images: (params) => request('/api/visitor/images' + qs(params)),
+    series: (folder) => request('/api/visitor/series' + qs({ folder })),
     random: (params) => request('/api/visitor/random' + qs(params)),
 
     /** 图片地址：缩略图优先高压缩 WebP（/img/{id}/{w}.webp），原图 /img/{id} 始终保留原始无损分辨率。 */
@@ -244,7 +245,7 @@
       form.append('file', file, file.name);
       form.append('tags', tags.join(','));
       form.append('folder', folder || '');
-      return request('/api/user/direct-upload', { method: 'POST', body: form });
+      return request('/api/user/direct-upload', { method: 'POST', headers: { 'X-Review-Action': '1' }, body: form });
     },
 
     // ---- 管理 ----
@@ -291,6 +292,10 @@
     tagCleanupPlan: () => request('/api/admin/tags/cleanup-plan'),
     renameTag: (from, to, removeFrom = false, updateVocab = true) =>
       request('/api/admin/tags/rename', { method: 'POST', body: { from, to, removeFrom, updateVocab } }),
+    stripNoTagFolders: (dryRun = true) =>
+      request('/api/admin/tags/strip-notag-folders', { method: 'POST', body: { dryRun } }),
+    backfillImplies: (dryRun = true) =>
+      request('/api/admin/tags/backfill-implies', { method: 'POST', body: { dryRun } }),
     adminFolders: () => request('/api/admin/folders'),
 
     // ---- 审核：用户提交的图片与标签建议（队列长度也在 overview 的 pending* 里）----
@@ -318,8 +323,11 @@
     // 这里原先的 createTag / deleteTag 两个封装从来没有调用点，是零验证的暴露面，已删除。
     // 端点本身仍在（见 docs/dev/api.md）：POST /api/admin/tags 目前没有产品消费方。
 
-    batchTags: (ids, add, remove, visible) =>
-      request('/api/admin/images/tags', { method: 'POST', body: { ids, add, remove, visible } }),
+    batchTags: (ids, add, remove, visible, filter) => {
+      const body = { ids, add, remove, visible };
+      if (!ids?.length && filter && typeof filter === 'object' && !Array.isArray(filter)) body.filter = filter;
+      return request('/api/admin/images/tags', { method: 'POST', body });
+    },
     batchTagsPerImage: (items, source = 'manual', note = '') =>
       request('/api/admin/images/tags/batch', { method: 'POST', body: { items, source, note } }),
     tagBatches: () => request('/api/admin/images/tags/batches'),
@@ -329,6 +337,7 @@
     autotagConfig: () => request('/api/admin/autotag/config'),
     saveAutotagConfig: (patch) => request('/api/admin/autotag/config', { method: 'POST', body: patch }),
     autotagQueue: (status = 'all') => request('/api/admin/autotag/queue' + qs({ status })),
+    autotagFolders: (params = {}) => request('/api/admin/autotag/folders' + qs(params)),
     autotagEnqueue: (payloadOrIds, options = {}) => Array.isArray(payloadOrIds)
       ? request('/api/admin/autotag/enqueue', { method: 'POST', body: Object.assign({ imageIds: payloadOrIds }, options) })
       : request('/api/admin/autotag/enqueue', { method: 'POST', body: payloadOrIds }),
@@ -341,8 +350,11 @@
       return request('/api/admin/autotag/clear', { method: 'POST', body });
     },
 
-    moveImages: (ids, targetFolder, extraTags) =>
-      request('/api/admin/images/move', { method: 'POST', body: { ids, targetFolder, extraTags } }),
+    moveImages: (ids, targetFolder, extraTags, filter) => {
+      const body = { ids, targetFolder, extraTags };
+      if (!ids?.length && filter && typeof filter === 'object' && !Array.isArray(filter)) body.filter = filter;
+      return request('/api/admin/images/move', { method: 'POST', body });
+    },
 
     /** 批量添加图片：multipart 上传，folder 指定目标子文件夹，tags 是上传时直接加的标签 */
     uploadImages: (files, folder, overwrite, onProgress, tags) =>
@@ -390,6 +402,14 @@
 
     setFolderVisibility: (folder, visible) =>
       request('/api/admin/folders/visibility', { method: 'POST', body: { targetFolder: folder, extraTags: visible ? ['visible'] : [] } }),
+    setSeriesFolder: (folder, enabled) =>
+      request('/api/admin/folders/series', { method: 'POST', body: { folder, enabled } }),
+    normalizeFolderNames: (folder, prefix = '', dryRun = true) =>
+      request('/api/admin/folders/normalize-names', { method: 'POST', body: { folder, prefix, dryRun } }),
+    renameMergeFolder: (from, to, dryRun = true) =>
+      request('/api/admin/folders/rename-merge', { method: 'POST', body: { from, to, dryRun } }),
+    organizeByWork: (options = {}) =>
+      request('/api/admin/folders/organize-by-work', { method: 'POST', body: options }),
 
     backgrounds: () => request('/api/admin/backgrounds'),
     uploadBackground: (file) => {
@@ -420,10 +440,15 @@
     indexOptions: () => request('/api/admin/index-options'),
     /** 空目录清理。dryRun 为真时只预演，返回将要删掉的目录列表而不动磁盘。 */
     cleanEmptyFolders: (dryRun) => request('/api/admin/folders/clean-empty', { method: 'POST', body: { dryRun: !!dryRun } }),
-    saveIndexOptions: (exclude, maxDepth) =>
-      request('/api/admin/index-options', { method: 'POST', body: { exclude, maxDepth } }),
+    saveIndexOptions: (exclude, maxDepth, noTagFolders, seriesFolders) => {
+      const body = { exclude, maxDepth };
+      if (Array.isArray(noTagFolders)) body.noTagFolders = noTagFolders;
+      if (Array.isArray(seriesFolders)) body.seriesFolders = seriesFolders;
+      return request('/api/admin/index-options', { method: 'POST', body });
+    },
 
-    reindex: (forceFull) => request('/api/admin/reindex' + qs({ forceFull: forceFull ? 'true' : '' }), { method: 'POST' }),
+    reindex: (forceFull, folder) =>
+      request('/api/admin/reindex' + qs({ forceFull: forceFull ? 'true' : '', folder }), { method: 'POST' }),
     reindexStatus: () => request('/api/admin/reindex/status'),
 
     /** 移动日志：data\move-log.json */
@@ -431,6 +456,13 @@
 
     /** 索引对账：磁盘 vs 索引，用来回答「我刚移的那张去哪了 / 有没有丢文件」 */
     reconcile: () => request('/api/admin/reconcile'),
+    deleteDiskDuplicates: (paths) =>
+      request('/api/admin/reconcile/delete-disk-duplicates', { method: 'POST', body: { paths } }),
+    similarScan: (maxDistance = 8) =>
+      request('/api/admin/reconcile/similar/scan', { method: 'POST', body: { maxDistance } }),
+    similarStatus: () => request('/api/admin/reconcile/similar'),
+    similarMerge: (keepId, dropIds) =>
+      request('/api/admin/reconcile/similar/merge', { method: 'POST', body: { keepId, dropIds } }),
 
     /** 管理图库列表（含未公开图片）。folder 由服务端在分页前精确过滤。默认按最新修改排序。 */
     adminImages: async (params) => {

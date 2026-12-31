@@ -3,11 +3,16 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
-  const tagText = (name) => (window.I18n ? window.I18n.tagLabel(name) : name);
+  const t = (key, params, fallback = key) => {
+    const text = I18n.t(key, params);
+    return !text || text === key ? fallback : text;
+  };
+  const tagText = (name) => I18n.tagLabel(name);
 
   let pageLimit = 35;
   let lastTagNeedle = null;
+  const expandedFolders = new Set();
+  const collapsedGroups = new Set();
 
   /** 响应式每页张数：桌面端 5 列 × 7 行 = 35 张；手机窄屏 2 列 × 8 行 = 16 张；平板 3 列 × 6 行 = 18 张。 */
   function preferredPageSize() {
@@ -19,9 +24,15 @@
 
   const state = {
     q: '',
-    tags: [],          // 包含（AND，精确标签）
+    tags: [],          // 包含（精确标签）
     exclude: [],       // 排除（精确标签）
     folder: '',        // 目录筛选（父目录含其下所有子目录）
+    orientation: '',
+    minRes: '',
+    likedOnly: false,
+    tagMode: 'and',
+    sidebarMode: localStorage.getItem('sakura_sidebar_mode') === 'folders' ? 'folders' : 'tags',
+    tagSort: localStorage.getItem('sakura_tag_sort') === 'name' ? 'name' : 'count',
     sort: 'random',
     page: 1,
     pageSize: preferredPageSize(),
@@ -33,6 +44,8 @@
   };
 
   let tagCounts = [];
+  let tagRequest = 0;
+  let loadPending = false;
   /** 目录列表（服务端给的是「点进去能看到多少张」，含子目录）。检索时与标签一起列在左侧。 */
   let folderCounts = [];
 
@@ -59,6 +72,15 @@
     });
     fig.appendChild(img);
 
+    const isSeries = item.seriesCount > 1 && item.seriesFolder;
+    if (isSeries) {
+      fig.classList.add('is-series');
+      const badge = document.createElement('span');
+      badge.className = 'card-badge series-badge';
+      badge.textContent = t('gallery.seriesBadge', { count: item.seriesCount }, `${item.seriesCount}P`);
+      fig.appendChild(badge);
+    }
+
     if (!item.visible) {
       const flag = document.createElement('span');
       flag.className = 'card-badge hidden-only';
@@ -68,7 +90,8 @@
 
     const open = (event) => {
       if (event) event.preventDefault();
-      onOpen(item);
+      if (isSeries) Lightbox.openSeries(item.seriesFolder);
+      else onOpen(item);
     };
     fig.addEventListener('click', open);
     fig.addEventListener('keydown', (event) => {
@@ -109,9 +132,33 @@
 
   // ---- 数据加载 ----
 
+  function imageFilters() {
+    return {
+      q: state.q,
+      tag: state.tags.join(','),
+      exclude: state.exclude.join(','),
+      folder: state.folder,
+      orientation: state.orientation,
+      minRes: state.minRes,
+      likedOnly: state.likedOnly ? 'true' : '',
+      tagMode: state.tagMode === 'or' ? 'or' : '',
+    };
+  }
+
   async function loadTags() {
+    const request = ++tagRequest;
+    const { q, ...filters } = imageFilters();
+    const facetParams = { ...filters, imgQ: q };
     try {
-      tagCounts = await API.tags();
+      const counts = await (Object.values(facetParams).some(Boolean)
+        ? API.tags('', {
+          ...facetParams,
+          includeHidden: window.Auth?.isAdmin ? 'true' : '',
+          respectRating: window.Auth?.isAdmin ? 'true' : '',
+        })
+        : API.tags());
+      if (request !== tagRequest) return;
+      tagCounts = counts;
       renderTagList();
     } catch (err) {
       console.error(err);
@@ -127,13 +174,124 @@
     }
   }
 
-  /**
-   * 左侧筛选栏。默认列标签；一旦搜索框里有词，就同时列出命中的**标签与目录**，
-   * 顺序固定为「标签 → 目录」——目录是位置，标签是内容，找内容时先看内容。
-   *
-   * 三条约束都由服务端保证：列表里只出现真实存在、点进去有图的条目；标签点击是精确匹配；
-   * 目录点击进入该目录（父目录含其下所有子目录）。因此每一行的数字与实际结果数一致。
-   */
+  function appendCount(btn, count) {
+    const label = document.createElement('span');
+    label.className = 'n';
+    label.textContent = count;
+    btn.appendChild(label);
+  }
+
+  function tagCategory(entry) {
+    return entry.category || I18n.tagCategory(entry.name);
+  }
+
+  function tagChip(entry) {
+    const item = document.createElement('div');
+    item.className = 'tag-chip-item';
+    item.style.display = 'inline-flex';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tag-chip';
+    const category = tagCategory(entry);
+    if (category) btn.classList.add(`tag-cat-${category}`);
+    const included = state.tags.includes(entry.name);
+    const excluded = state.exclude.includes(entry.name);
+    btn.classList.toggle('is-active', included);
+    btn.classList.toggle('is-excluded', excluded);
+    btn.setAttribute('aria-pressed', String(included));
+    btn.title = t('gallery.tagFilterHint', undefined, '点击包含标签，右键排除');
+    btn.textContent = tagText(entry.name);
+    appendCount(btn, entry.count);
+    btn.addEventListener('click', () => toggleTag(entry.name, false));
+    btn.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      toggleTag(entry.name, true);
+    });
+
+    const exclude = document.createElement('button');
+    exclude.type = 'button';
+    exclude.className = 'tag-chip tag-exclude-btn';
+    exclude.title = t('gallery.excludeTagHint', { tag: tagText(entry.name) }, `排除标签 ${tagText(entry.name)}`);
+    exclude.setAttribute('aria-label', exclude.title);
+    exclude.setAttribute('aria-pressed', String(excluded));
+    exclude.textContent = '−';
+    exclude.addEventListener('click', () => toggleTag(entry.name, true));
+    item.append(btn, exclude);
+    return item;
+  }
+
+  function renderFolderTree(host, needle) {
+    const roots = new Map();
+    for (const entry of folderCounts) {
+      const root = entry.name.split('/', 1)[0];
+      if (!roots.has(root)) roots.set(root, { entry: null, children: [] });
+      const group = roots.get(root);
+      if (entry.name === root) group.entry = entry;
+      else group.children.push(entry);
+    }
+
+    const matches = (entry) => entry.name.toLowerCase().includes(needle);
+    const folderRow = (entry, label, child = false) => {
+      const row = document.createElement('div');
+      row.className = child ? 'folder-tree-row folder-tree-child' : 'folder-tree-row';
+      row.style.flexBasis = '100%';
+      if (child) row.style.paddingInlineStart = '1.5em';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tag-chip folder-chip';
+      const active = state.folder === entry.name;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.title = t('gallery.folderFilterHint', undefined, '按目录筛选');
+      const icon = document.createElement('span');
+      icon.className = 'tag-kind';
+      icon.textContent = entry.isSeries ? '📚' : '📁';
+      if (entry.isSeries) icon.title = t('gallery.seriesFolder', undefined, '合集');
+      btn.appendChild(icon);
+      const at = needle ? label.toLowerCase().indexOf(needle) : -1;
+      if (at >= 0) {
+        const highlight = document.createElement('mark');
+        highlight.textContent = label.slice(at, at + needle.length);
+        btn.append(label.slice(0, at), highlight, label.slice(at + needle.length));
+      } else {
+        btn.append(label);
+      }
+      appendCount(btn, entry.count);
+      btn.addEventListener('click', () => toggleFolder(entry.name));
+      row.appendChild(btn);
+      return row;
+    };
+
+    for (const [name, group] of roots) {
+      const children = group.children.filter(matches);
+      if (!group.entry || (!matches(group.entry) && !children.length)) continue;
+      const row = folderRow(group.entry, name);
+      const expanded = !!needle || expandedFolders.has(name);
+      if (children.length) {
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'tag-chip folder-tree-toggle';
+        toggle.textContent = expanded ? '▾' : '▸';
+        toggle.title = expanded
+          ? t('gallery.collapseFolder', { folder: name }, `收起 ${name}`)
+          : t('gallery.expandFolder', { folder: name }, `展开 ${name}`);
+        toggle.setAttribute('aria-label', toggle.title);
+        toggle.setAttribute('aria-expanded', String(expanded));
+        toggle.disabled = !!needle;
+        toggle.addEventListener('click', () => {
+          if (expanded) expandedFolders.delete(name);
+          else expandedFolders.add(name);
+          renderTagList();
+        });
+        row.prepend(toggle);
+      }
+      host.appendChild(row);
+      if (expanded) {
+        for (const child of children) host.appendChild(folderRow(child, child.name.slice(name.length + 1), true));
+      }
+    }
+  }
+
   function renderTagList() {
     const host = $('tagList');
     if (!host) return;
@@ -142,65 +300,74 @@
     lastTagNeedle = needle;
     host.textContent = '';
 
-    const match = (name) => !needle || name.toLowerCase().includes(needle);
-    const chips = (list, kind) => {
-      list.slice(0, 300).forEach((entry) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'tag-chip';
-        if (kind === 'tag' && state.tags.includes(entry.name)) btn.classList.add('is-active');
-        if (kind === 'tag' && state.exclude.includes(entry.name)) btn.classList.add('is-excluded');
-        if (kind === 'folder' && state.folder === entry.name) btn.classList.add('is-active');
-        btn.title = kind === 'tag'
-          ? t('gallery.tagFilterHint')
-          : t('gallery.folderFilterHint');
-        if (kind === 'folder') {
-          const icon = document.createElement('span');
-          icon.className = 'tag-kind';
-          icon.textContent = '📁';
-          btn.appendChild(icon);
-        }
-        btn.append(document.createTextNode(kind === 'tag' ? tagText(entry.name) : entry.name));
-        const n = document.createElement('span');
-        n.className = 'n';
-        n.textContent = entry.count;
-        btn.appendChild(n);
-
-        if (kind === 'tag') {
-          btn.addEventListener('click', () => toggleTag(entry.name, false));
-          btn.addEventListener('contextmenu', (event) => {
-            event.preventDefault();
-            toggleTag(entry.name, true);
-          });
-        } else {
-          btn.addEventListener('click', () => toggleFolder(entry.name));
-        }
-        host.appendChild(btn);
+    const renderGroup = (key, label, entries) => {
+      if (!entries.length) return;
+      const heading = document.createElement('div');
+      heading.className = 'tag-group';
+      const toggle = document.createElement('button');
+      const collapsed = collapsedGroups.has(key);
+      toggle.type = 'button';
+      toggle.className = 'tag-chip tag-group-toggle';
+      toggle.textContent = `${collapsed ? '▸' : '▾'} ${label}`;
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      toggle.addEventListener('click', () => {
+        if (collapsed) collapsedGroups.delete(key);
+        else collapsedGroups.add(key);
+        renderTagList();
       });
-    };
-    const heading = (text) => {
-      const h = document.createElement('p');
-      h.className = 'tag-group';
-      h.textContent = text;
-      host.appendChild(h);
+      heading.appendChild(toggle);
+      host.appendChild(heading);
+      if (!collapsed) for (const entry of entries) host.appendChild(tagChip(entry));
     };
 
-    const tagHits = tagCounts.filter((t) => match(t.name));
-    const folderHits = needle ? folderCounts.filter((f) => match(f.name)) : [];
-
-    if (!tagHits.length && !folderHits.length) {
-      const p = document.createElement('p');
-      p.className = 'muted';
-      p.textContent = t('gallery.emptyFilters');
-      host.appendChild(p);
-      return;
+    if (state.sidebarMode === 'tags') {
+      const tags = tagCounts.filter((entry) => I18n.tagMatches(entry.name, needle));
+      tags.sort((a, b) => (state.tagSort === 'count' ? b.count - a.count : 0) || a.name.localeCompare(b.name));
+      const groups = {
+        work: [],
+        character: [],
+        artist: [],
+        meta: [],
+        rating: [],
+        other: [],
+      };
+      for (const entry of tags) {
+        const category = tagCategory(entry);
+        (Object.hasOwn(groups, category) ? groups[category] : groups.other).push(entry);
+      }
+      const hasWork = state.tags.some((name) => {
+        const entry = tagCounts.find((tag) => tag.name === name);
+        return tagCategory(entry || { name }) === 'work';
+      });
+      if (hasWork) {
+        renderGroup('related', t('gallery.relatedCharacters', undefined, '相关角色'),
+          groups.character.filter((entry) => entry.count > 0).slice(0, 24));
+      }
+      const labels = {
+        work: t('gallery.tagGroupWork', undefined, '作品'),
+        character: t('gallery.tagGroupCharacter', undefined, '角色'),
+        artist: t('gallery.tagGroupArtist', undefined, '画师'),
+        meta: t('gallery.tagGroupMeta', undefined, '元信息'),
+        rating: t('gallery.tagGroupRating', undefined, '分级'),
+        other: t('gallery.tagGroupOther', undefined, '其他'),
+      };
+      for (const [key, entries] of Object.entries(groups)) renderGroup(key, labels[key], entries);
     }
 
-    if (needle && folderHits.length) heading(t('gallery.tagsGroup'));
-    chips(tagHits, 'tag');
-    if (needle && folderHits.length) {
-      heading(t('gallery.foldersGroup'));
-      chips(folderHits, 'folder');
+    if (state.sidebarMode === 'folders') {
+      renderFolderTree(host, needle);
+    } else if (needle && folderCounts.some((entry) => entry.name.toLowerCase().includes(needle))) {
+      const heading = document.createElement('p');
+      heading.className = 'tag-group';
+      heading.textContent = t('gallery.foldersGroup', undefined, '目录');
+      host.appendChild(heading);
+      renderFolderTree(host, needle);
+    }
+    if (!host.children.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = t('gallery.emptyFilters', undefined, '没有匹配的筛选项');
+      host.appendChild(p);
     }
     host.scrollTop = prevScroll;
   }
@@ -212,6 +379,7 @@
     state.seed = Date.now();
     renderTagList();
     renderActiveFilters();
+    loadTags();
     load();
   }
 
@@ -229,33 +397,97 @@
     state.seed = Date.now();
     renderTagList();
     renderActiveFilters();
+    loadTags();
+    load();
+  }
+
+  function tagModeLabel() {
+    return state.tagMode === 'or'
+      ? t('gallery.tagModeOr', undefined, '匹配任一标签')
+      : t('gallery.tagModeAnd', undefined, '匹配全部标签');
+  }
+
+  function syncAdvancedFilterControls() {
+    const orientation = $('orientationSelect');
+    const minRes = $('minResSelect');
+    const likedOnly = $('likedOnlyToggle');
+    const tagMode = $('tagModeToggle');
+    if (orientation) orientation.value = state.orientation;
+    if (minRes) minRes.value = state.minRes;
+    if (likedOnly) likedOnly.checked = state.likedOnly;
+    if (tagMode) {
+      const isOr = state.tagMode === 'or';
+      tagMode.textContent = tagModeLabel();
+      tagMode.setAttribute('aria-pressed', String(isOr));
+      tagMode.classList.toggle('is-active', isOr);
+    }
+  }
+
+  function applyAdvancedFilters() {
+    state.page = 1;
+    state.seed = Date.now();
+    syncAdvancedFilterControls();
+    renderActiveFilters();
+    loadTags();
     load();
   }
 
   function renderActiveFilters() {
     const host = $('activeFilters');
     if (!host) return;
-    host.textContent = '';
+    const quick = $('browseQuickFilters');
+    for (const container of [host, quick]) {
+      if (!container) continue;
+      container.textContent = '';
+      const addPill = (text, onRemove, tag = '') => {
+        const pill = document.createElement('span');
+        pill.className = 'pill';
+        const cat = tag && I18n.tagCategory(tag);
+        if (cat) pill.classList.add(`tag-cat-${cat}`);
+        const label = document.createElement('span');
+        label.textContent = text;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = '×';
+        btn.setAttribute('aria-label', t('gallery.removeFilter', { filter: text }));
+        btn.addEventListener('click', onRemove);
+        pill.append(label, btn);
+        container.appendChild(pill);
+      };
+      state.tags.forEach((tag) => addPill('#' + tagText(tag), () => toggleTag(tag, false), tag));
+      state.exclude.forEach((tag) => addPill(t('gallery.excludeFilter', { tags: tagText(tag) }), () => toggleTag(tag, true), tag));
+      if (state.folder) addPill(t('gallery.folderFilter', { folder: state.folder }), () => toggleFolder(state.folder));
+      if (state.q.trim()) addPill(t('gallery.searchFilter', { query: state.q.trim() }), clearSearchTerm);
+      if (state.orientation) {
+        const label = $('orientationSelect')?.selectedOptions[0]?.textContent.trim() || state.orientation;
+        addPill(t('gallery.orientationFilter', { orientation: label }, `方向：${label}`), () => {
+          state.orientation = '';
+          applyAdvancedFilters();
+        });
+      }
+      if (state.minRes) {
+        const label = $('minResSelect')?.selectedOptions[0]?.textContent.trim() || state.minRes.toUpperCase();
+        addPill(t('gallery.minResFilter', { res: label }, `最低分辨率：${label}`), () => {
+          state.minRes = '';
+          applyAdvancedFilters();
+        });
+      }
+      if (state.likedOnly) {
+        addPill(t('gallery.likedOnly', undefined, '仅看已收藏'), () => {
+          state.likedOnly = false;
+          applyAdvancedFilters();
+        });
+      }
+      if (state.tagMode === 'or') {
+        addPill(tagModeLabel(), () => {
+          state.tagMode = 'and';
+          applyAdvancedFilters();
+        });
+      }
+    }
 
-    const addPill = (label, onRemove) => {
-      const pill = document.createElement('span');
-      pill.className = 'pill';
-      pill.append(document.createTextNode(label));
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.textContent = '×';
-      btn.setAttribute('aria-label', t('gallery.removeFilter', { filter: label }));
-      btn.addEventListener('click', onRemove);
-      pill.appendChild(btn);
-      host.appendChild(pill);
-    };
-
-    state.tags.forEach((tag) => addPill('#' + tagText(tag), () => toggleTag(tag, false)));
-    state.exclude.forEach((tag) => addPill(t('gallery.excludeFilter', { tags: tagText(tag) }), () => toggleTag(tag, true)));
-    if (state.folder) addPill(t('gallery.folderFilter', { folder: state.folder }), () => toggleFolder(state.folder));
-    if (state.q.trim()) addPill(t('gallery.searchFilter', { query: state.q.trim() }), clearSearchTerm);
-
-    const activeCount = state.tags.length + state.exclude.length + (state.folder ? 1 : 0) + (state.q.trim() ? 1 : 0);
+    const activeCount = state.tags.length + state.exclude.length
+      + [state.folder, state.q.trim(), state.orientation, state.minRes, state.likedOnly, state.tagMode === 'or'].filter(Boolean).length;
     const openBtn = $('sidebarOpen');
     if (openBtn) {
       let badge = openBtn.querySelector('.filter-badge');
@@ -271,26 +503,7 @@
       }
     }
 
-    const quick = $('browseQuickFilters');
-    if (quick) {
-      quick.textContent = '';
-      quick.classList.toggle('is-hidden', activeCount === 0);
-      const addQuick = (text, onRemove) => {
-        const pill = document.createElement('span');
-        pill.className = 'pill';
-        const label = document.createElement('span');
-        label.textContent = text;
-        const x = document.createElement('button');
-        x.type = 'button'; x.textContent = '×'; x.setAttribute('aria-label', t('gallery.removeFilter', { filter: text }));
-        x.addEventListener('click', onRemove);
-        pill.append(label, x);
-        quick.appendChild(pill);
-      };
-      state.tags.forEach((tag) => addQuick('#' + tagText(tag), () => toggleTag(tag, false)));
-      state.exclude.forEach((tag) => addQuick(t('gallery.excludeFilter', { tags: tagText(tag) }), () => toggleTag(tag, true)));
-      if (state.folder) addQuick(t('gallery.folderFilter', { folder: state.folder }), () => toggleFolder(state.folder));
-      if (state.q.trim()) addQuick(t('gallery.searchFilter', { query: state.q.trim() }), clearSearchTerm);
-    }
+    quick?.classList.toggle('is-hidden', activeCount === 0);
   }
 
   /**
@@ -303,6 +516,7 @@
     state.q = '';
     state.page = 1;
     renderActiveFilters();
+    loadTags();
     load();
   }
 
@@ -320,7 +534,10 @@
   }
 
   async function load() {
-    if (state.loading) return;
+    if (state.loading) {
+      loadPending = true;
+      return;
+    }
     state.loading = true;
     const grid = $('grid');
     grid.setAttribute('aria-busy', 'true');
@@ -343,10 +560,8 @@
       const adminView = !!(window.Auth && Auth.isAdmin);
 
       const data = await API.images({
-        q: state.q,
-        tag: state.tags.join(','),
-        exclude: state.exclude.join(','),
-        folder: state.folder,
+        ...imageFilters(),
+        collapseSeries: state.folder ? '' : 'true',
         sort: state.sort,
         page: state.page,
         pageSize: state.pageSize,
@@ -355,6 +570,7 @@
         respectRating: adminView ? 'true' : '',
       });
 
+      if (loadPending) return;
       state.items = data.items || [];
       state.total = data.total || 0;
       state.pageCount = data.pageCount || 1;
@@ -378,6 +594,10 @@
     } finally {
       state.loading = false;
       grid.removeAttribute('aria-busy');
+      if (loadPending) {
+        loadPending = false;
+        load();
+      }
     }
   }
 
@@ -410,6 +630,7 @@
 
     init() {
       const refreshTagLabels = () => {
+        syncAdvancedFilterControls();
         renderTagList();
         renderActiveFilters();
         const view = $('view-browse');
@@ -419,6 +640,12 @@
       window.addEventListener('tag-vocab:changed', refreshTagLabels);
 
       document.addEventListener('user:changed', () => {
+        if (!window.Auth?.authenticated && state.likedOnly) {
+          state.likedOnly = false;
+          const likedToggle = $('likedOnlyToggle');
+          if (likedToggle) likedToggle.checked = false;
+          renderActiveFilters();
+        }
         if (!state.items.length) return;
         const grid = $('grid');
         grid.textContent = '';
@@ -426,13 +653,9 @@
           (it) => Lightbox.open(it, state.items, state.items.indexOf(it)), idx)));
         // 身份变了就重取一次：访客看到的是公开档，登录后可能有新的分级图片进来，
         // 退出登录则要退回公开档 —— 两件事都只能由服务端按新身份重新过滤。
+        loadTags();
         load();
       });
-
-      // 首屏可能是访客：图库现在对所有人开放，直接加载即可（拿到的是公开档）。
-      loadTags();
-      loadFolders();
-      load();
 
       // 图库被改动之后（审核通过、改标签、改可见性、删除、重新索引、改显示范围）：
       // 正在看图库就立刻重取，否则标脏等下次进入。分级过滤也在服务端按当前标签算，
@@ -441,18 +664,95 @@
         state.loaded = false;
         const view = document.getElementById('view-browse');
         if (view && !view.classList.contains('is-hidden')) {
-          renderTagList();
+          loadTags();
+          loadFolders();
           load();
         }
       });
 
-      $('searchInput').addEventListener('input', UI.debounce((event) => {
-        state.q = event.target.value;
-        state.page = 1;
+      const searchInput = $('searchInput');
+      UI.bindTagAutocomplete(searchInput, {
+        hashMode: true,
+        getExtraTags: () => tagCounts.map((t) => t.name),
+        onPick: (key) => {
+          const excluded = state.exclude.indexOf(key);
+          if (excluded >= 0) state.exclude.splice(excluded, 1);
+          if (!state.tags.includes(key)) state.tags.push(key);
+          state.q = searchInput.value;
+          state.page = 1;
+          state.seed = Date.now();
+          renderTagList();
+          renderActiveFilters();
+          loadTags();
+          load();
+        },
+      });
+
+      searchInput.addEventListener('input', UI.debounce((event) => {
         renderTagList();
+        const value = event.target.value;
+        if (/(?:^|\s)#[^\s,，#]*$/.test(value) || state.q === value) return;
+        state.q = value;
+        state.page = 1;
         renderActiveFilters();
+        loadTags();
         load();
       }, 320));
+
+      const sidebarTabs = { tags: $('sidebarTabTags'), folders: $('sidebarTabFolders') };
+      const tagSortSelect = $('tagSortSelect');
+      const tagSortParent = tagSortSelect?.parentElement;
+      // 直接放在共享容器里的下拉框只隐藏自身。
+      const tagSortWrapper = tagSortParent?.querySelectorAll('button, input, select, textarea').length === 1
+        ? tagSortParent : null;
+      const syncSidebarMode = () => {
+        for (const [mode, tab] of Object.entries(sidebarTabs)) {
+          const active = mode === state.sidebarMode;
+          tab?.classList.toggle('is-active', active);
+          tab?.setAttribute('aria-selected', String(active));
+        }
+        const showTagSort = state.sidebarMode === 'tags';
+        tagSortSelect?.classList.toggle('is-hidden', !showTagSort);
+        tagSortWrapper?.classList.toggle('is-hidden', !showTagSort);
+      };
+      for (const [mode, tab] of Object.entries(sidebarTabs)) {
+        tab?.addEventListener('click', () => {
+          state.sidebarMode = mode;
+          localStorage.setItem('sakura_sidebar_mode', mode);
+          syncSidebarMode();
+          renderTagList();
+        });
+      }
+      syncSidebarMode();
+      if (tagSortSelect) tagSortSelect.value = state.tagSort;
+      tagSortSelect?.addEventListener('change', (event) => {
+        state.tagSort = event.target.value === 'name' ? 'name' : 'count';
+        localStorage.setItem('sakura_tag_sort', state.tagSort);
+        renderTagList();
+      });
+
+      $('orientationSelect')?.addEventListener('change', (event) => {
+        state.orientation = event.target.value;
+        applyAdvancedFilters();
+      });
+      $('minResSelect')?.addEventListener('change', (event) => {
+        state.minRes = event.target.value;
+        applyAdvancedFilters();
+      });
+      $('tagModeToggle')?.addEventListener('click', () => {
+        state.tagMode = state.tagMode === 'and' ? 'or' : 'and';
+        applyAdvancedFilters();
+      });
+      $('likedOnlyToggle')?.addEventListener('change', (event) => {
+        const toggle = event.target;
+        if (toggle.checked && !window.Auth?.user) {
+          UI.toast(t('auth.loginRequired', undefined, '请先登录'), 'err');
+          toggle.checked = false;
+          return;
+        }
+        state.likedOnly = toggle.checked;
+        applyAdvancedFilters();
+      });
 
       $('sortSelect').addEventListener('change', (event) => {
         state.sort = event.target.value;
@@ -466,12 +766,13 @@
         state.exclude = [];
         state.folder = '';
         state.q = '';
-        state.page = 1;
-        state.seed = Date.now();
+        state.orientation = '';
+        state.minRes = '';
+        state.likedOnly = false;
+        state.tagMode = 'and';
         $('searchInput').value = '';
         renderTagList();
-        renderActiveFilters();
-        load();
+        applyAdvancedFilters();
       });
 
       $('shuffleAgain').addEventListener('click', () => {
@@ -485,13 +786,13 @@
         $('sidebar')?.classList.add('is-open');
         $('sidebarBackdrop')?.classList.remove('is-hidden');
         document.body.classList.add('sidebar-open');
-        if (window.UI && UI.syncModalScroll) UI.syncModalScroll();
+        UI.syncModalScroll();
       };
       const closeSidebar = () => {
         $('sidebar')?.classList.remove('is-open');
         $('sidebarBackdrop')?.classList.add('is-hidden');
         document.body.classList.remove('sidebar-open');
-        if (window.UI && UI.syncModalScroll) UI.syncModalScroll();
+        UI.syncModalScroll();
       };
 
       // 移动端底部筛选抽屉支持从顶部把手向下轻滑关闭
@@ -542,13 +843,20 @@
           Object.assign(state, saved);
           $('searchInput').value = state.q || '';
           $('sortSelect').value = state.sort || 'random';
-          renderActiveFilters();
         }
       } catch (_) { /* 忽略 */ }
+      syncAdvancedFilterControls();
+      renderActiveFilters();
+
+      // 首屏使用已恢复的筛选条件。访客也可加载公开图库。
+      loadTags();
+      loadFolders();
+      load();
 
       window.addEventListener('beforeunload', () => {
         sessionStorage.setItem('filters', JSON.stringify({
           q: state.q, tags: state.tags, exclude: state.exclude, folder: state.folder, sort: state.sort, page: state.page,
+          orientation: state.orientation, minRes: state.minRes, likedOnly: state.likedOnly, tagMode: state.tagMode,
         }));
       });
     },
@@ -562,6 +870,7 @@
       state.seed = Date.now();
       renderTagList();
       renderActiveFilters();
+      loadTags();
       load();
     },
 

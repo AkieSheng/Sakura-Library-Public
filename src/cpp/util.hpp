@@ -82,10 +82,11 @@ inline uint64_t parse_u64(std::string_view s, uint64_t def) {
     return result.ec == std::errc{} && result.ptr == end ? value : def;
 }
 
+// 约束：Windows 走 MoveFileExW（写穿透替换）、POSIX 走同目录 rename；调用方须保证 tmp 与 dst 同目录同分区以维持原子替换语义。
 inline bool replace_file_atomic(const std::filesystem::path& tmp, const std::filesystem::path& dst,
                                 std::error_code& ec) {
 #ifdef _WIN32
-    if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         ec.clear();
     } else {
         ec.assign(static_cast<int>(GetLastError()), std::system_category());

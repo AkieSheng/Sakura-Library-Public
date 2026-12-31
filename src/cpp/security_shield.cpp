@@ -136,7 +136,7 @@ std::string query_dns_txt(const std::string& domain) {
     uint16_t txid = ++tx_seq;
     pkt.push_back(static_cast<uint8_t>(txid >> 8));
     pkt.push_back(static_cast<uint8_t>(txid & 0xFF));
-    // Standard query, RD=1
+    // 标准 DNS 查询，RD=1
     pkt.push_back(0x01); pkt.push_back(0x00);
     pkt.push_back(0x00); pkt.push_back(0x01); // QDCOUNT=1
     pkt.push_back(0x00); pkt.push_back(0x00);
@@ -227,10 +227,10 @@ std::string query_dns_txt(const std::string&) { return ""; }
 // 常见云服务器、IDC 机房、CDN、VPN 与机场上游 ASN 集合
 bool is_known_datacenter_asn(uint32_t asn) {
     static const std::unordered_set<uint32_t> kSet = {
-        // Major Hyperscalers & Clouds
+        // 主流公有云厂商 ASN
         16509, 14618, 15169, 396982, 8075, 14061, 20473, 24940, 16276, 63949,
         31898, 45102, 37963, 132203, 45090, 136907, 13335, 209242, 20940, 54113,
-        // Popular VPS / Colocation / Proxy / Airport Transit ASNs
+        // 常见 VPS、托管机房、代理与中转 ASN
         9009, 212238, 60068, 49505, 51167, 36352, 46562, 29802, 12876, 35540,
         53667, 60781, 28753, 16265, 25820, 906, 54574, 917, 57695, 3258,
         9312, 4785, 21859, 40676, 174, 6939, 149794, 141039, 26925, 44477,
