@@ -1,0 +1,56 @@
+# 图库本体
+source-graph/
+
+# 运行时数据
+data/
+
+# 缩略图缓存
+thumbs/
+
+# 日志
+logs/
+
+# Visual Studio 本机状态
+.vs/
+
+# 发布产物
+dist/
+src/**/bin/
+src/**/obj/
+
+# 本地工具 cloudflared.exe
+tools/
+
+# 站长机器专用的快捷启动文件
+Open-Library.bat
+Open-Library-Local.url
+
+# 临时/测试脚本产物
+*.tmp
+*.bak
+_opentest.bat
+.shots/
+# 从线上往本机拉数据/图片时留在仓库根目录的临时包（.deploy/pull-*.sh 与 pull-fast.mjs）
+.pull-*.tgz
+
+# NuGet 缓存
+.nuget-packages/
+
+# 一次性工具的编译产物
+tools/**/bin/
+tools/**/obj/
+
+# 文档与 AI 开发入口随代码提交，提交归属见 docs/dev/standards/docs.md。
+
+# Isolated LAN test runtime
+.lan-test/
+.deploy/
+
+# C++ 后端编译产物
+src/cpp/*.o
+src/cpp/*.d
+src/cpp/sakura-server.exe
+src/cpp/sakura-server
+
+# 站长记录文件
+*.txt

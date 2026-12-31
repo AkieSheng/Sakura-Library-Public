@@ -1,0 +1,1583 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#ffd9e8">
+<title>桜色図書館 · Sakura Library</title>
+<meta name="description" content="随机邂逅一张画 —— 日系插画图库，支持标签检索。">
+<link rel="icon" href="/img/favicon.svg" type="image/svg+xml">
+<!-- 首屏引导块：主图、每日推荐条、背景图的 preload 与数据都由服务端算好替换下面这个元素
+     （实现在 src/cpp/handlers.cpp）。内容是 null 时说明服务端没替换它 ——
+     页面不会报错，只会退回「等几个串行接口才知道图是谁」那条慢路。
+     这个 id 必须留在静态文件里：scripts/checks/dom-ids.mjs 靠它比对 JS 的 id 引用。 -->
+<script type="application/json" id="homeBoot">null</script>
+<link rel="stylesheet" href="/css/app.css">
+<script src="/js/theme-boot.js"></script>
+</head>
+<body>
+<!-- 背景层：图片 + 虚化 + 遮罩 -->
+<div class="bg-layer" id="bgLayer" aria-hidden="true">
+  <div class="bg-image" id="bgImage"></div>
+  <!-- 压暗遮罩：透明度来自 CSS 变量 --bg-dim，不需要 id。
+           这里原来也叫 bgDim，与管理面板的压暗滑块撞名，于是 $("bgDim") 拿到的是这个 div，
+           滑块被绑到了错误的元素上：滑块完全失效，而且 --bg-dim 会被写成 "undefined%"。 -->
+      <div class="bg-dim"></div>
+  <canvas class="petals" id="petals" aria-hidden="true"></canvas>
+</div>
+
+<!-- 这里原本有一个「跳到主要内容」的无障碍跳转链接。移动端上它会被上滑/回弹手势露出来，
+       既挡视线、又诱导使用者往上滑从而触发下拉刷新，所以按站长的要求整体去掉。 -->
+<header class="topbar glass">
+  <div class="topbar-left">
+    <button class="icon-btn nav-drawer-btn" id="navDrawerToggle" type="button"
+            aria-label="打开导航菜单" title="打开导航菜单" aria-controls="navDrawer" aria-expanded="false"
+            data-i18n-aria-label="nav.openMenu" data-i18n-title="nav.openMenu">
+      <span data-icon="menu"></span>
+    </button>
+    <div class="brand" id="brandHome" role="button" tabindex="0" title="返回随机首页" data-i18n-title="nav.homeTitle">
+      <span class="brand-mark" data-icon="sakura"></span>
+      <span class="brand-text">
+        <strong id="siteName">桜色図書館</strong>
+        <small id="siteNameEn">Sakura Library</small>
+      </span>
+    </div>
+  </div>
+
+  <nav class="topbar-quick-tabs" role="tablist" aria-label="快捷导航" data-i18n-aria-label="nav.quickNav">
+    <button class="tab is-active" data-view="hero" role="tab" aria-selected="true">
+      <span data-icon="dice"></span><span data-i18n="nav.hero">随机</span>
+    </button>
+    <button class="tab" data-view="browse" role="tab" aria-selected="false">
+      <span data-icon="grid"></span><span data-i18n="nav.browse">图库</span>
+    </button>
+    <button class="tab" data-view="community" role="tab" aria-selected="false">
+      <span data-icon="community"></span><span data-i18n="nav.community">社区</span>
+    </button>
+    <button class="tab" data-view="rank" role="tab" aria-selected="false">
+      <span data-icon="heart"></span><span data-i18n="nav.rank">排行</span>
+    </button>
+  </nav>
+
+  <div class="topbar-actions">
+    <nav class="topbar-info-nav" aria-label="站点信息" data-i18n-aria-label="hero.siteInfoNav">
+      <button class="hero-topbar-item topbar-desktop-only" id="btnAnnouncement" type="button" data-i18n="hero.announcement">站点公告</button>
+      <button class="hero-topbar-item topbar-desktop-only" id="btnUserGuide" type="button" data-i18n="hero.guide">使用说明</button>
+      <button class="hero-topbar-item topbar-desktop-only" id="btnContact" type="button" data-i18n="hero.contact">联系我们</button>
+      <button class="hero-topbar-item" id="btnUserCenter" type="button" data-i18n="hero.userCenter">用户中心</button>
+      <button class="icon-btn topbar-mobile-info" id="btnMobileSiteInfo" type="button" title="站点公告与帮助" aria-label="站点公告与帮助" data-i18n-title="hero.siteHelp" data-i18n-aria-label="hero.siteHelp">
+        <span data-icon="info"></span>
+      </button>
+    </nav>
+  </div>
+</header>
+
+<!-- 左侧丝滑弹出主导航抽屉（M3 Expressive Modal Navigation Drawer） -->
+<div class="nav-drawer-backdrop is-hidden" id="navDrawerBackdrop" aria-hidden="true"></div>
+<aside class="nav-drawer glass" id="navDrawer" role="dialog" aria-modal="true" aria-label="主导航" data-i18n-aria-label="nav.mainNav">
+  <div class="nav-drawer-head">
+    <div class="brand">
+      <span class="brand-mark" data-icon="sakura"></span>
+      <span class="brand-text">
+        <strong id="drawerSiteName">桜色図書館</strong>
+        <small id="drawerSiteNameEn">Sakura Library</small>
+      </span>
+    </div>
+    <button class="icon-btn icon-btn-sm" id="navDrawerClose" type="button" aria-label="关闭导航菜单" data-i18n-aria-label="nav.closeMenu">
+      <span data-icon="close"></span>
+    </button>
+  </div>
+
+  <div class="nav-drawer-account" id="drawerAccount">
+    <div class="nav-drawer-user" id="drawerUserProfile" role="button" tabindex="0" title="打开用户主页" data-i18n-title="nav.profileTitle">
+      <span class="nav-drawer-avatar" data-icon="user"></span>
+      <div class="nav-drawer-user-copy">
+        <strong id="drawerUserName"><span data-i18n="nav.guestName">访客</span></strong>
+        <small id="drawerUserSub"><span data-i18n="nav.guestHint">登录后同步收藏、投稿和设置。</span></small>
+      </div>
+    </div>
+    <div class="nav-drawer-account-actions">
+      <button class="btn btn-sm btn-primary topbar-upload is-hidden" id="btnUserUpload" type="button"
+              title="上传图片到图库" data-i18n-title="nav.uploadTitle">
+        <span data-icon="upload"></span><span class="btn-label" data-i18n="nav.upload">上传图片</span>
+      </button>
+      <div class="user-account-wrap">
+        <div class="user-chip is-hidden" id="userChip">
+          <button class="user-name" id="userName" type="button" aria-haspopup="dialog" aria-expanded="false"
+                  title="打开用户中心" data-i18n-title="nav.userCenterTitle">
+            <span data-icon="user"></span><span id="userNameText">—</span><span class="user-name-caret" aria-hidden="true">▾</span>
+          </button>
+          <button class="link" id="btnUserLogout" title="退出用户账号" data-i18n="nav.logout" data-i18n-title="nav.logoutUserTitle">退出</button>
+        </div>
+        <!-- 管理会话有自己的一颗退出按钮：两套会话相互独立，各退各的，
+             合成一颗时只能退掉其中一个（见 auth.js 的 renderChip）。 -->
+        <div class="user-chip admin-chip is-hidden" id="adminChip">
+          <span class="user-name user-name-static" title="当前为管理员会话" data-i18n-title="nav.adminBadgeTitle">
+            <span data-icon="lock"></span><span data-i18n="nav.adminBadge">站长</span>
+          </span>
+          <button class="link" id="btnAdminLogout" title="退出管理员会话" data-i18n="nav.logout" data-i18n-title="nav.logoutAdminTitle">退出</button>
+        </div>
+      </div>
+      <button class="btn btn-sm btn-primary" id="btnUserLogin" type="button" data-i18n="nav.loginOrRegister">登录 / 注册</button>
+    </div>
+  </div>
+
+  <nav class="nav-drawer-list" role="tablist" aria-label="页面切换" data-i18n-aria-label="nav.pageSwitch">
+    <p class="nav-drawer-group" data-i18n="nav.exploreGroup">探索</p>
+    <button class="nav-item tab is-active" data-view="hero" role="tab" aria-selected="true">
+      <span class="nav-item-icon" data-icon="dice"></span>
+      <span data-i18n="nav.hero">随机</span>
+    </button>
+    <button class="nav-item tab" data-view="browse" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="grid"></span>
+      <span data-i18n="nav.browse">图库</span>
+    </button>
+    <button class="nav-item tab" data-view="community" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="community"></span>
+      <span data-i18n="nav.community">社区</span>
+    </button>
+    <button class="nav-item tab" data-view="rank" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="heart"></span>
+      <span data-i18n="nav.rank">排行</span>
+    </button>
+
+    <div class="nav-drawer-divider"></div>
+    <p class="nav-drawer-group" data-i18n="nav.personalGroup">个人空间</p>
+    <button class="nav-item tab" data-view="mine" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="bookmark"></span>
+      <span data-i18n="nav.mine">我的</span>
+    </button>
+    <button class="nav-item tab" data-view="user" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="user"></span>
+      <span data-i18n="nav.user">用户</span>
+      <span class="uc-dot is-hidden" id="drawerRulesDot"></span>
+    </button>
+    <button class="nav-item tab" data-view="settings" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="settings"></span>
+      <span data-i18n="nav.settings">设置</span>
+    </button>
+
+    <div class="nav-drawer-divider"></div>
+    <p class="nav-drawer-group" data-i18n="nav.adminGroup">站点管理</p>
+    <button class="nav-item tab tab-admin" data-view="admin" role="tab" aria-selected="false">
+      <span class="nav-item-icon" data-icon="shield"></span>
+      <span data-i18n="nav.admin">管理面板</span>
+    </button>
+  </nav>
+
+  <div class="nav-drawer-foot">
+    <button class="btn btn-sm btn-ghost" id="drawerLangBtn" type="button">
+      <span data-icon="globe"></span><span id="drawerLangText">English</span>
+    </button>
+    <button class="btn btn-sm btn-ghost" id="drawerThemeBtn" type="button">
+      <span data-icon="moon"></span><span id="drawerThemeText">深色模式</span>
+    </button>
+  </div>
+</aside>
+
+<!-- 图库筛选抽屉（直接挂载于 body 下，桌面端右侧 Side Sheet、移动端底部 M3 Bottom Sheet，不受 .view 动画包含块干扰且与左上角菜单零冲突） -->
+<div class="sidebar-backdrop is-hidden" id="sidebarBackdrop" aria-hidden="true"></div>
+<aside class="sidebar glass" id="sidebar" aria-label="筛选" data-i18n-aria-label="gallery.filterBtn">
+  <div class="sidebar-handle" aria-hidden="true"><span></span></div>
+  <div class="sidebar-head">
+    <h2 data-i18n="gallery.filterTitle">标签筛选</h2>
+    <button class="icon-btn icon-btn-sm" id="sidebarClose" aria-label="收起筛选" data-i18n-aria-label="gallery.closeFilter">✕</button>
+  </div>
+
+  <div class="field">
+    <span class="field-icon" data-icon="search"></span>
+    <input type="search" id="searchInput" placeholder="搜索标签、目录或文件名" data-i18n-placeholder="gallery.searchPlaceholder" autocomplete="off">
+  </div>
+
+  <div class="field">
+    <label for="sortSelect" class="sr-only" data-i18n="gallery.sortLabel">排序</label>
+    <select id="sortSelect">
+      <option value="random" data-i18n="gallery.sortRandom">随机</option>
+      <option value="newest" data-i18n="gallery.sortNewest">最近修改</option>
+      <option value="oldest" data-i18n="gallery.sortOldest">最早修改</option>
+      <option value="name" data-i18n="gallery.sortName">文件名</option>
+      <option value="size" data-i18n="gallery.sortSize">文件大小</option>
+      <option value="largest" data-i18n="gallery.sortPixels">像素数</option>
+      <option value="folder" data-i18n="gallery.sortFolder">目录</option>
+    </select>
+  </div>
+
+  <div class="active-filters" id="activeFilters"></div>
+
+  <div class="tag-list" id="tagList" role="group" aria-label="标签" data-i18n-aria-label="gallery.tagsGroup"></div>
+
+  <div class="sidebar-foot">
+    <button class="link" id="clearFilters" data-i18n="gallery.clearFilters">清除筛选</button>
+    <span class="count" id="resultCount"></span>
+    <button class="btn btn-sm btn-primary" id="sidebarDone" type="button" data-i18n="gallery.doneFilter">完成</button>
+  </div>
+</aside>
+
+<main id="main">
+
+  <!-- ============ 视图一：随机邂逅 ============ -->
+  <section class="view view-hero" id="view-hero" aria-label="随机图片" data-i18n-aria-label="hero.sectionLabel">
+    <div class="hero-stage glass">
+      <div class="hero-media" id="heroMedia">
+        <div class="hero-figure" id="heroFigure">
+          <div class="hero-frame" id="heroFrame">
+            <div class="hero-placeholder" id="heroPlaceholder">
+              <div class="loader-cat" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <p data-i18n="hero.picking">正在挑选图片…</p>
+            </div>
+            <!-- 原图可能很大（库里有 9 MB、甚至 100 MB / 1.97 亿像素的图），
+                 这里在图片正中显示环形进度（微信风），避免慢网下首页看起来像卡死。 -->
+            <div class="hero-progress is-hidden" id="heroProgress" role="progressbar"
+                 aria-label="原图加载进度" data-i18n-aria-label="hero.progressLabel" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <svg class="hero-progress-ring" viewBox="0 0 100 100" aria-hidden="true">
+                <circle class="hero-progress-track" cx="50" cy="50" r="44"></circle>
+                <circle class="hero-progress-arc" cx="50" cy="50" r="44"></circle>
+              </svg>
+              <div class="hero-progress-label">
+                <strong class="hero-progress-pct">0%</strong>
+                <span class="hero-progress-bytes"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-info">
+        <div class="hero-info-text">
+          <p class="tagline" id="heroTagline"><span data-i18n="hero.defaultTagline">随机邂逅一张画</span></p>
+          <h1 class="hero-title" id="heroTitle"><span data-i18n="hero.welcome">准备好了吗？</span></h1>
+          <div class="hero-tags" id="heroTags"></div>
+          <div class="hero-meta" id="heroMeta"></div>
+        </div>
+
+        <!-- 站点入口按用途拆开：行动（上传图片）在顶栏做主按钮，公告有自己的公告条，
+             账号功能在右上角的用户名处，说明与联系方式在页脚。原先五件事挤在主图下方一行，
+             结果是每一件都不突出。 -->
+
+        <div class="hero-actions" id="heroActions">
+          <div class="hero-actions-primary">
+            <button class="btn btn-primary" id="heroNext">
+              <span data-icon="dice"></span> <span data-i18n="hero.nextImage">换一张</span>
+            </button>
+            <button class="btn" id="heroOriginal" title="按需加载原图，文件可能较大" data-i18n-title="hero.originalSizeHint">
+              <span data-icon="image"></span> <span class="btn-label" data-i18n="hero.viewOriginal">查看原图</span>
+            </button>
+            <button class="hero-actions-toggle only-mobile" id="heroActionsToggle" type="button" aria-expanded="false" aria-controls="heroActionsMore" aria-label="更多操作" data-i18n-aria-label="hero.moreActions" title="更多操作" data-i18n-title="hero.moreActions">
+              <span data-icon="moreVertical"></span>
+            </button>
+          </div>
+          <div class="hero-actions-more" id="heroActionsMore">
+            <a class="btn" id="heroDownload" download>
+              <span data-icon="download"></span> <span data-i18n="hero.downloadOriginal">下载原图</span>
+            </a>
+            <button class="btn btn-ghost" id="heroDetails" type="button">
+              <span data-icon="info"></span> <span data-i18n="hero.imageDetails">图片详情</span>
+            </button>
+            <button class="btn btn-ghost" id="btnTagSuggest" title="标签经审核后生效" data-i18n-title="hero.suggestTagHint">
+              <span data-icon="tag"></span> <span data-i18n="hero.suggestTag">补充标签</span>
+            </button>
+            <button class="btn btn-ghost is-hidden" id="btnDirectTag" title="保存后立即生效" data-i18n-title="hero.editTagHint" data-i18n="hero.editTag">编辑标签</button>
+            <button class="btn btn-ghost" id="btnDeleteSuggest" title="提交下架申请，等待审核" data-i18n-title="hero.reportDeleteHint" data-i18n="hero.reportDelete">申请下架</button>
+            <button class="btn btn-ghost is-hidden" id="btnHeroAdminTag" data-i18n="hero.editTag">编辑标签</button>
+            <button class="btn btn-danger is-hidden" id="btnHeroAdminDelete" data-i18n="gallery.deleteImage">删除图片</button>
+          </div>
+          <span class="hint"><kbd>R</kbd> / <kbd data-i18n="hero.keySpace">空格</kbd> <span data-i18n="hero.nextImage">换一张</span> · <kbd>G</kbd> <span data-i18n="hero.openGallery">打开图库</span></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="hero-strip glass">
+      <div class="strip-head">
+        <h2 data-i18n="hero.dailyTitle">每日推荐</h2>
+        <div class="hero-site-links" aria-label="打开图库" data-i18n-aria-label="hero.openGallery">
+          <button class="link" id="heroMore" data-i18n="hero.allGallery">全部图库 →</button>
+        </div>
+      </div>
+      <div class="strip" id="heroStrip"></div>
+      <p class="strip-gate" id="heroStripGate" data-i18n="hero.dailyLogin">登录后查看每日推荐。</p>
+    </div>
+  </section>
+
+  <!-- ============ 视图二：图库 ============ -->
+  <section class="view view-browse is-hidden" id="view-browse" aria-label="图库" data-i18n-aria-label="gallery.title">
+    <div class="browse-layout">
+      <div class="content">
+        <div class="content-head glass">
+          <button class="btn btn-ghost" id="sidebarOpen"><span data-icon="filter"></span> <span data-i18n="gallery.filterBtn">筛选</span></button>
+          <p class="query-summary" id="querySummary"><span data-i18n="gallery.allImages">全部图片</span></p>
+          <div class="head-actions">
+            <button class="btn btn-ghost" id="shuffleAgain"><span data-icon="dice"></span> <span data-i18n="gallery.shuffleBtn">换一批</span></button>
+          </div>
+        </div>
+        <div class="browse-quick-filters is-hidden" id="browseQuickFilters" aria-label="已选筛选条件" data-i18n-aria-label="gallery.activeFilters"></div>
+
+        <div class="grid" id="grid" aria-live="polite"></div>
+        <div class="empty is-hidden" id="empty">
+          <span data-icon="ghost"></span>
+          <p data-i18n="gallery.empty">暂无符合条件的图片</p>
+        </div>
+        <div class="pager" id="pager"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 社区：只展示用户上传且审核通过的图片 ============ -->
+  <section class="view view-community is-hidden" id="view-community" aria-label="社区" data-i18n-aria-label="community.title">
+    <div class="community-head glass">
+      <div>
+        <h2 data-i18n="community.title">社区</h2>
+        <!-- 社区标题保持精简：产品界面不展示“只展示审核通过投稿 / R18 / Coser 模糊”的说明字幕。
+             安全边界仍由服务端 API 强制执行：社区只接受审核通过的用户投稿，并按查看者的显示范围处理敏感内容。 -->
+      </div>
+      <div class="community-head-actions">
+        <!-- 社区标题不显示“X 位投稿者 · X 张已通过”的运营统计，避免无关数字挤占标题区域。
+             API 仍保留 total / contributorCount 供分页和后续功能使用；这里仅删除展示节点，不改变接口语义。 -->
+        <button class="btn btn-ghost" id="communityReload" data-i18n="common.refresh">刷新</button>
+      </div>
+    </div>
+    <div class="community-feed" id="communityFeed" aria-live="polite"></div>
+    <div class="empty is-hidden" id="communityEmpty">
+      <span data-icon="image"></span>
+      <p data-i18n="community.empty">暂无社区投稿</p>
+    </div>
+    <div class="pager" id="communityPager"></div>
+  </section>
+
+  <!-- ============ 视图四：排行榜 ============ -->
+  <section class="view view-rank is-hidden" id="view-rank" aria-label="排行榜" data-i18n-aria-label="rank.title">
+    <div class="rank-head glass">
+      <div>
+        <h2 data-i18n="rank.title">排行榜</h2>
+      </div>
+      <div class="rank-stats" id="rankStats"></div>
+    </div>
+
+    <div class="rank-layout">
+      <div class="rank-main">
+        <div class="rank-toolbar glass">
+          <h3 data-i18n="rank.tabImages">图片排行</h3>
+          <span class="count" id="rankCount"></span>
+        </div>
+        <div class="grid" id="rankGrid" aria-live="polite"></div>
+        <div class="empty is-hidden" id="rankEmpty">
+          <span data-icon="heart"></span>
+          <p data-i18n="rank.imagesEmpty">还没有图片获赞，去图库看看吧。</p>
+        </div>
+        <div class="pager" id="rankPager"></div>
+      </div>
+
+      <aside class="rank-side glass">
+        <h3 data-i18n="rank.tabUsers">用户排行</h3>
+        <ol class="rank-users" id="rankUsers"></ol>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ 视图五：我的（个人图片流：收藏 / 历史 / 投稿与待审核） ============ -->
+  <section class="view view-mine is-hidden" id="view-mine" aria-label="我的" data-i18n-aria-label="mine.title">
+    <div class="hub-page-head glass">
+      <div>
+        <h2 data-i18n="mine.title">我的</h2>
+      </div>
+      <div class="hub-page-actions">
+        <button class="btn btn-sm btn-primary is-hidden" id="mineQuickUpload" type="button">
+          <span data-icon="upload"></span><span data-i18n="mine.quickUpload">上传新图片</span>
+        </button>
+        <button class="btn btn-sm btn-ghost" id="mineRefresh" type="button" data-i18n="common.refresh">刷新</button>
+      </div>
+    </div>
+
+    <div class="hub-guest-card glass is-hidden" id="mineGuestCard">
+      <h3 data-i18n="mine.loginTitle">登录后查看「我的」</h3>
+      <button class="btn btn-primary" id="mineLoginBtn" type="button" data-i18n="nav.loginOrRegister">登录 / 注册</button>
+    </div>
+
+    <div class="hub-page-body" id="mineContent">
+      <nav class="hub-subtabs glass" id="mineSubTabs" role="tablist">
+        <button class="hub-subtab is-active" data-minetab="overview" type="button" data-i18n="mine.tabOverview">概览</button>
+        <button class="hub-subtab" data-minetab="favorites" type="button" data-i18n="mine.tabFavorites">我的收藏</button>
+        <button class="hub-subtab" data-minetab="history" type="button" data-i18n="mine.tabHistory">浏览历史</button>
+        <button class="hub-subtab" data-minetab="submissions" type="button" data-i18n="mine.tabSubmissions">我的投稿</button>
+      </nav>
+
+      <div class="mine-panel" id="minePanelOverview">
+        <div class="card glass hub-section-card">
+          <div class="hub-section-head">
+            <h3 data-i18n="userCenter.favoritesTitle">我的收藏</h3>
+            <button class="link" id="mineOvMoreFav" type="button" data-i18n="mine.viewAll">查看全部</button>
+          </div>
+          <div class="history-grid hub-grid" id="mineOvFavGrid"></div>
+          <p class="muted is-hidden" id="mineOvFavEmpty" data-i18n="userCenter.favoritesEmpty">暂无收藏，去图库逛逛吧～</p>
+        </div>
+
+        <div class="card glass hub-section-card">
+          <div class="hub-section-head">
+            <h3 data-i18n="userCenter.historyTitle">浏览历史</h3>
+            <button class="link" id="mineOvMoreHist" type="button" data-i18n="mine.viewAll">查看全部</button>
+          </div>
+          <div class="history-grid hub-grid" id="mineOvHistGrid"></div>
+          <p class="muted is-hidden" id="mineOvHistEmpty" data-i18n="userCenter.historyEmpty">暂无浏览记录</p>
+        </div>
+
+        <div class="card glass hub-section-card">
+          <div class="hub-section-head">
+            <h3 data-i18n="mine.pendingTitle">投稿与审核进度</h3>
+            <button class="link" id="mineOvMoreSub" type="button" data-i18n="mine.viewAll">查看全部</button>
+          </div>
+          <div class="submission-list" id="mineOvSubList"></div>
+          <p class="muted is-hidden" id="mineOvSubEmpty" data-i18n="userCenter.submissionsEmpty">暂无投稿记录</p>
+        </div>
+      </div>
+
+      <div class="mine-panel is-hidden" id="minePanelFavorites">
+        <div class="card glass hub-section-card">
+          <div class="hub-section-head">
+            <h3 data-i18n="userCenter.favoritesTitle">我的收藏</h3>
+            <span class="muted" id="mineFavSummary"></span>
+          </div>
+          <div class="history-grid hub-grid" id="mineFavGrid"></div>
+          <p class="muted is-hidden" id="mineFavEmpty" data-i18n="userCenter.favoritesEmpty">暂无收藏，去图库逛逛吧～</p>
+          <div class="pager" id="mineFavPager"></div>
+        </div>
+      </div>
+
+      <div class="mine-panel is-hidden" id="minePanelHistory">
+        <div class="card glass hub-section-card">
+          <div class="hub-section-head">
+            <div>
+              <h3 data-i18n="userCenter.historyTitle">浏览历史</h3>
+              <p class="muted" id="mineHistSummary"></p>
+            </div>
+            <button class="btn btn-sm btn-ghost" id="mineHistClear" type="button" data-i18n="mine.clearHistory">清空历史</button>
+          </div>
+          <div class="history-grid hub-grid" id="mineHistGrid"></div>
+          <p class="muted is-hidden" id="mineHistEmpty" data-i18n="userCenter.historyEmpty">暂无浏览记录</p>
+        </div>
+      </div>
+
+      <div class="mine-panel is-hidden" id="minePanelSubmissions">
+        <div class="card glass hub-section-card">
+          <p class="auth-hint m3-status-banner" id="mineSubSummary"></p>
+          <div class="submission-sections">
+            <section class="submission-section">
+              <h3 class="user-panel-section-title" data-i18n="mine.imageSubmissions">图片投稿</h3>
+              <div class="submission-list" id="mineUploadList"></div>
+            </section>
+            <section class="submission-section">
+              <h3 class="user-panel-section-title" data-i18n="mine.tagSuggestions">标签建议</h3>
+              <div class="submission-list" id="mineSuggestionList"></div>
+            </section>
+            <section class="submission-section">
+              <h3 class="user-panel-section-title" data-i18n="mine.removalRequests">下架申请</h3>
+              <div class="submission-list" id="mineDeletionList"></div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 视图六：用户（个人能力与活动中心：收藏/历史/投稿进度/显示范围/审核权/审核规范） ============ -->
+  <section class="view view-user is-hidden" id="view-user" aria-label="用户" data-i18n-aria-label="nav.user">
+    <div class="hub-guest-card glass is-hidden" id="userPageGuest">
+      <h2 data-i18n="userPage.loginTitle">登录后管理账号</h2>
+      <button class="btn btn-primary" id="userPageLoginBtn" type="button" data-i18n="nav.loginOrRegister">登录 / 注册</button>
+    </div>
+
+    <div class="hub-page-body" id="userPageContent">
+      <div class="user-banner glass">
+        <div class="user-banner-main">
+          <span class="user-banner-avatar" data-icon="user"></span>
+          <div class="user-banner-meta">
+            <div class="user-banner-title-row">
+              <h2 id="userPageName">—</h2>
+              <span class="user-email-pill is-hidden" id="userPageEmailBadge"></span>
+            </div>
+            <p class="muted" id="userPageBio"><span data-i18n="userPage.noBio">还没有填写简介。</span></p>
+          </div>
+        </div>
+        <div class="hub-page-actions">
+          <button class="btn btn-sm btn-primary" id="userPageGoMine" type="button" data-i18n="userPage.goMine">前往我的图库</button>
+          <button class="btn btn-sm btn-ghost" id="userPageGoSettings" type="button" data-i18n="userPage.goSettings">前往设置</button>
+          <button class="btn btn-sm btn-ghost" id="userPageLogout" type="button" data-i18n="nav.logout">退出</button>
+        </div>
+      </div>
+
+      <div class="user-stats-grid">
+        <button class="user-stat-card glass" id="statBtnFavorites" type="button">
+          <strong id="statFavCount">0</strong>
+          <span data-i18n="userPage.statsFavorites">已收藏</span>
+        </button>
+        <button class="user-stat-card glass" id="statBtnHistory" type="button">
+          <strong id="statHistCount">0</strong>
+          <span data-i18n="userPage.statsHistory">浏览历史</span>
+        </button>
+        <button class="user-stat-card glass" id="statBtnPending" type="button">
+          <strong id="statPendingCount">0</strong>
+          <span data-i18n="userPage.statsPending">待审核</span>
+        </button>
+        <button class="user-stat-card glass" id="statBtnUploads" type="button">
+          <strong id="statUploadCount">0</strong>
+          <span data-i18n="userPage.statsUploads">已投稿</span>
+        </button>
+      </div>
+
+      <div class="card glass hub-section-card">
+        <h3 data-i18n="userPage.sectionPermissions">显示范围与审核权</h3>
+        <div class="user-center-grid">
+          <button class="user-center-item" type="button" id="upBtnRating">
+            <strong data-i18n="userCenter.ratingTitle">显示范围</strong>
+            <small id="upRatingSummary"><span data-i18n="userCenter.defaultRating">当前：默认</span></small>
+          </button>
+          <button class="user-center-item" type="button" id="upBtnReviewPerm">
+            <strong data-i18n="userCenter.reviewPermTitle">申请审核权</strong>
+            <small data-i18n="userCenter.reviewPermDesc">申请图片上传或标签审核权限</small>
+          </button>
+          <button class="user-center-item" type="button" id="upBtnReviewRules">
+            <strong><span data-i18n="userCenter.reviewRulesTitle">审核规范</span><span class="uc-dot is-hidden" id="upRulesDot"></span></strong>
+            <small id="upRulesSummary" data-i18n="userCenter.reviewRulesDesc">获批审核权后需先阅读并确认</small>
+          </button>
+          <button class="user-center-item is-hidden" type="button" id="upBtnModeration">
+            <strong data-i18n="userCenter.moderationTitle">投稿审核</strong>
+            <small data-i18n="userCenter.moderationDesc">审核其他用户提交的内容</small>
+          </button>
+        </div>
+      </div>
+
+      <div class="card glass hub-section-card">
+        <div class="hub-section-head">
+          <h3 data-i18n="mine.pendingTitle">投稿与审核进度</h3>
+          <button class="link" id="userPageMoreSubs" type="button" data-i18n="mine.viewAll">查看全部</button>
+        </div>
+        <div class="submission-list" id="userPagePendingList"></div>
+        <p class="muted is-hidden" id="userPagePendingEmpty" data-i18n="userCenter.submissionsEmpty">暂无投稿记录</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 视图七：设置（账号资料、邮箱验证、语言设定、外观主题与站点信息） ============ -->
+  <section class="view view-settings is-hidden" id="view-settings" aria-label="设置" data-i18n-aria-label="settingsPage.title">
+    <div class="hub-page-head glass">
+      <div>
+        <h2 data-i18n="settingsPage.title">设置</h2>
+      </div>
+    </div>
+
+    <div class="settings-grid">
+      <div class="card glass hub-section-card">
+        <div class="settings-card-head">
+          <span class="settings-card-icon" data-icon="globe"></span>
+          <div>
+            <h3 data-i18n="settingsPage.languageTitle">界面语言</h3>
+          </div>
+        </div>
+        <div class="segmented-row" role="group" aria-label="界面语言" data-i18n-aria-label="settingsPage.languageTitle">
+          <button class="seg-btn is-active" id="setLangZh" type="button" data-set-lang="zh-CN" data-i18n="settingsPage.languageZh">简体中文</button>
+          <button class="seg-btn" id="setLangEn" type="button" data-set-lang="en-US" data-i18n="settingsPage.languageEn">English</button>
+        </div>
+      </div>
+
+      <div class="card glass hub-section-card">
+        <div class="settings-card-head">
+          <span class="settings-card-icon" data-icon="palette"></span>
+          <div>
+            <h3 data-i18n="settingsPage.themeTitle">外观</h3>
+          </div>
+        </div>
+        <div class="segmented-row" role="group" aria-label="明暗模式" data-i18n-aria-label="settingsPage.colorMode">
+          <button class="seg-btn" id="setThemeLight" type="button" data-set-theme="light" data-i18n="settingsPage.modeLight">浅色模式</button>
+          <button class="seg-btn" id="setThemeDark" type="button" data-set-theme="dark" data-i18n="settingsPage.modeDark">深色模式</button>
+        </div>
+        <div class="settings-seeds" id="settingsSeeds" role="group" aria-label="主题色" data-i18n-aria-label="settingsPage.themeColor">
+          <button class="settings-seed-btn" type="button" data-seed="sakura">
+            <span class="m3-seed-dot" data-seed="sakura" aria-hidden="true"></span>
+            <span data-i18n="settingsPage.seedSakura">樱花粉</span>
+          </button>
+          <button class="settings-seed-btn" type="button" data-seed="lavender">
+            <span class="m3-seed-dot" data-seed="lavender" aria-hidden="true"></span>
+            <span data-i18n="settingsPage.seedLavender">薰衣草</span>
+          </button>
+          <button class="settings-seed-btn" type="button" data-seed="cobalt">
+            <span class="m3-seed-dot" data-seed="cobalt" aria-hidden="true"></span>
+            <span data-i18n="settingsPage.seedCobalt">晴空蓝</span>
+          </button>
+          <button class="settings-seed-btn" type="button" data-seed="sage">
+            <span class="m3-seed-dot" data-seed="sage" aria-hidden="true"></span>
+            <span data-i18n="settingsPage.seedSage">抹茶青</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card glass hub-section-card" id="settingsAccountCard">
+      <div class="settings-card-head">
+        <span class="settings-card-icon" data-icon="user"></span>
+        <div>
+          <h3 data-i18n="userCenter.profileSectionTitle">账号资料</h3>
+          <p class="muted" id="settingsAccountGuest" data-i18n="settingsPage.accountLoginHint">登录后可管理账号资料。</p>
+        </div>
+        <button class="btn btn-sm btn-primary is-hidden" id="settingsLoginBtn" type="button" data-i18n="nav.loginOrRegister">登录 / 注册</button>
+      </div>
+
+      <div class="user-center-profile" id="settingsAccountBody">
+        <div class="profile-grid">
+          <div class="profile-card">
+            <h4 class="profile-card-title" data-i18n="userCenter.basicInfoTitle">基本信息</h4>
+            <div class="profile-row">
+              <label for="profileUsername" data-i18n="userCenter.usernameLabel">用户名</label>
+              <div class="profile-inline">
+                <input type="text" id="profileUsername" autocomplete="username" maxlength="24">
+                <button class="btn btn-sm" id="profileSaveName" type="button" data-i18n="common.save">保存</button>
+              </div>
+            </div>
+            <div class="profile-row">
+              <label for="profileBio"><span data-i18n="userCenter.bioLabel">个人简介（20 字内）</span> <span class="bio-counter" id="profileBioCount">0/20</span></label>
+              <div class="profile-inline">
+                <input type="text" id="profileBio" maxlength="20" placeholder="填写简介" data-i18n-placeholder="userCenter.bioPlaceholder">
+                <button class="btn btn-sm" id="profileSaveBio" type="button" data-i18n="common.save">保存</button>
+              </div>
+            </div>
+          </div>
+          <div class="profile-card">
+            <h4 class="profile-card-title" data-i18n="userCenter.passwordCardTitle">安全密码</h4>
+            <div class="profile-row">
+              <label for="profileCurrentPassword" data-i18n="userCenter.currentPasswordLabel">当前密码</label>
+              <input type="password" id="profileCurrentPassword" autocomplete="current-password" placeholder="输入当前密码" data-i18n-placeholder="userCenter.currentPasswordPlaceholder">
+            </div>
+            <div class="profile-pass-pair">
+              <div class="profile-row">
+                <label for="profileNewPassword" data-i18n="userCenter.newPasswordLabel">新密码（至少 6 位）</label>
+                <input type="password" id="profileNewPassword" autocomplete="new-password" placeholder="输入新密码" data-i18n-placeholder="userCenter.newPasswordPlaceholder">
+              </div>
+              <div class="profile-row">
+                <label for="profileConfirmPassword" data-i18n="userCenter.confirmPasswordLabel">确认新密码</label>
+                <input type="password" id="profileConfirmPassword" autocomplete="new-password" placeholder="再次输入新密码" data-i18n-placeholder="userCenter.confirmPasswordPlaceholder">
+              </div>
+            </div>
+            <button class="btn btn-sm btn-primary" id="profileSavePassword" type="button" data-i18n="userCenter.updatePasswordBtn">更新密码</button>
+          </div>
+          <div class="profile-card" id="profileEmailCard">
+            <h4 class="profile-card-title" data-i18n="email.bindCardTitle">邮箱验证</h4>
+            <p class="auth-hint" id="profileEmailStatus" data-i18n="email.statusUnbound">未绑定邮箱</p>
+            <div class="profile-row">
+              <label for="profileEmailInput" data-i18n="auth.emailLabel">邮箱地址</label>
+              <div class="profile-inline">
+                <input type="email" id="profileEmailInput" autocomplete="email" placeholder="支持 QQ / 网易 / Gmail / Outlook" data-i18n-placeholder="email.bindInputPlaceholder">
+                <button class="btn btn-sm" id="btnProfileEmailStart" type="button" data-i18n="email.startBtn">获取验证指令</button>
+              </div>
+            </div>
+            <div class="email-verify-box is-hidden" id="profileEmailBox">
+              <div class="email-verify-row">
+                <span data-i18n="email.sendToLabel">收件地址</span>
+                <code id="profileEmailAddr"></code>
+                <button class="btn btn-xs" id="profileEmailCopyAddr" type="button" data-i18n="common.copy">复制</button>
+              </div>
+              <div class="email-verify-row">
+                <span data-i18n="email.codeLabel">验证码</span>
+                <code id="profileEmailCode"></code>
+                <button class="btn btn-xs" id="profileEmailCopyCode" type="button" data-i18n="common.copy">复制</button>
+              </div>
+              <div class="email-verify-actions">
+                <a class="btn btn-sm btn-primary" id="profileEmailMailto" href="#" data-i18n="email.openMailClient">打开邮件客户端发送</a>
+                <span class="email-verify-status is-waiting" id="profileEmailVerifyStatus" data-i18n="email.waitingStatus">等待邮件确认…</span>
+              </div>
+              <button class="btn btn-sm btn-primary is-hidden" id="btnProfileEmailBind" type="button" data-i18n="email.bindConfirmBtn">确认绑定邮箱</button>
+            </div>
+          </div>
+        </div>
+        <p class="form-error" id="profileError" role="alert"></p>
+        <p class="form-ok" id="profileOk" role="status"></p>
+      </div>
+    </div>
+
+    <div class="card glass hub-section-card">
+      <div class="settings-card-head">
+        <span class="settings-card-icon" data-icon="info"></span>
+        <div>
+          <h3 data-i18n="settingsPage.siteInfoTitle">站点信息与帮助</h3>
+          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.4</p>
+        </div>
+      </div>
+      <div class="row-actions settings-info-actions">
+        <button class="btn btn-sm btn-ghost" id="setBtnAnnouncement" type="button" data-i18n="hero.announcement">站点公告</button>
+        <button class="btn btn-sm btn-ghost" id="setBtnGuide" type="button" data-i18n="hero.guide">使用说明</button>
+        <button class="btn btn-sm btn-ghost" id="setBtnContact" type="button" data-i18n="hero.contact">联系我们</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 视图三：管理 ============ -->
+  <section class="view view-admin is-hidden" id="view-admin" aria-label="管理面板" data-i18n-aria-label="admin.panelTitle">
+    <div class="admin-lock glass" id="adminLock">
+      <h2><span data-icon="lock"></span> <span data-i18n="admin.loginTitle">管理员登录</span></h2>
+      <form id="loginForm" class="login-form">
+        <div class="field">
+          <input type="text" id="loginUser" value="admin" autocomplete="username" aria-label="用户名" data-i18n-aria-label="admin.loginUsername">
+        </div>
+        <div class="field">
+          <input type="password" id="loginPass" placeholder="口令" data-i18n-placeholder="admin.loginPassword" autocomplete="current-password" aria-label="口令" data-i18n-aria-label="admin.loginPassword">
+        </div>
+        <button class="btn btn-primary" type="submit" id="loginBtn" data-i18n="admin.loginSubmit">登录</button>
+        <p class="form-error" id="loginError" role="alert"></p>
+      </form>
+    </div>
+
+    <div class="admin-panel is-hidden" id="adminPanel">
+      <div class="admin-head glass">
+        <div class="admin-head-left">
+          <h2 data-i18n="admin.panelTitle">管理面板</h2>
+          <p class="muted" id="adminSummary">—</p>
+        </div>
+        <div class="admin-head-right">
+          <button class="btn btn-ghost" id="btnReindex" data-i18n="admin.reindex">重新索引</button>
+          <button class="btn btn-ghost" id="btnLogout" data-i18n="admin.logout">退出登录</button>
+        </div>
+      </div>
+
+      <div class="admin-warn is-hidden" id="pwWarn">
+        <span aria-hidden="true">⚠</span> <span data-i18n="admin.passwordWarning">仍在使用初始口令，请在「安全」页修改。</span>
+      </div>
+
+      <nav class="admin-tabs" role="tablist">
+        <button class="atab is-active" data-atab="images" data-i18n="admin.tabImages">图片与标签</button>
+        <button class="atab" data-atab="review"><span data-i18n="admin.tabReview">审核</span> <span class="atab-badge is-hidden" id="reviewBadge">0</span></button>
+        <button class="atab" data-atab="autotag"><span data-i18n="admin.tabAutotag">标签与溯源</span> <span class="atab-badge is-hidden" id="autotagBadge">0</span></button>
+        <button class="atab" data-atab="site" data-i18n="admin.tabSite">站点设置</button>
+        <button class="atab" data-atab="users" data-i18n="admin.tabUsers">账号管理</button>
+        <button class="atab" data-atab="security" data-i18n="admin.tabSecurity">安全</button>
+      </nav>
+
+      <!-- 审核：用户上传、标签建议、下架与审核权申请 -->
+      <div class="apanel is-hidden" data-apanel="review">
+        <div class="admin-toolbar glass">
+          <button class="btn btn-ghost" id="reviewReload" data-i18n="admin.reviewReload">刷新队列</button>
+          <label class="link" title="同时显示已处理的审核项" data-i18n-title="admin.reviewHistoryTitle"><input type="checkbox" id="reviewHistory"> <span data-i18n="admin.reviewHistory">显示已审核</span></label>
+          <div class="field field-inline">
+            <input type="text" id="reviewFolder" placeholder="通过后存入目录（默认：新增上传）" data-i18n-placeholder="admin.reviewFolderPlaceholder" list="folderOptions">
+          </div>
+          <div class="field field-inline review-reason-field">
+            <input type="text" id="reviewRejectReason" maxlength="500" placeholder="拒绝原因（拒绝时必填）" data-i18n-placeholder="admin.reviewRejectReasonPlaceholder">
+          </div>
+          <button class="btn btn-sm btn-primary" id="reviewApproveAll" data-i18n="admin.reviewApproveAll">全部通过</button>
+          <button class="btn btn-sm btn-danger" id="reviewRejectAll" data-i18n="admin.reviewRejectAll">全部拒绝</button>
+        </div>
+
+        <p class="admin-filter-summary" id="reviewSummary" data-i18n="admin.reviewSummaryInitial">待审：0</p>
+
+        <h3 class="review-title"><span data-i18n="admin.reviewUploads">待审上传</span> <span class="review-count" id="reviewUploadsCount">0</span>
+          <button class="link review-select" id="reviewUploadsSelect" type="button" data-i18n="admin.reviewSelectAll">全选待审</button></h3>
+        <div class="review-list" id="reviewUploads"></div>
+
+        <h3 class="review-title"><span data-i18n="admin.reviewSuggestions">待审标签建议</span> <span class="review-count" id="reviewSuggestionsCount">0</span>
+          <button class="link review-select" id="reviewSuggestionsSelect" type="button" data-i18n="admin.reviewSelectAll">全选待审</button></h3>
+        <div class="review-list" id="reviewSuggestions"></div>
+
+        <h3 class="review-title"><span data-i18n="admin.reviewDeletions">待审下架申请</span> <span class="review-count" id="reviewDeletionsCount">0</span>
+          <button class="link review-select" id="reviewDeletionsSelect" type="button" data-i18n="admin.reviewSelectAll">全选待审</button></h3>
+        <div class="review-list" id="reviewDeletions"></div>
+
+        <h3 class="review-title"><span data-i18n="admin.reviewPermissions">待审审核权申请</span> <span class="review-count" id="reviewPermissionsCount">0</span>
+          <button class="link review-select" id="reviewPermissionsSelect" type="button" data-i18n="admin.reviewSelectAll">全选待审</button></h3>
+        <div class="review-list" id="reviewPermissions"></div>
+
+        <p class="form-error" id="reviewError" role="alert"></p>
+        <p class="form-ok" id="reviewOk" role="status"></p>
+      </div>
+
+      <!-- 图片与标签 -->
+      <div class="apanel" data-apanel="images">
+        <div class="admin-toolbar glass">
+          <div class="field field-inline">
+            <span class="field-icon" data-icon="search"></span>
+            <input type="search" id="adminSearch" placeholder="按标签或文件名筛选，用 - 排除" data-i18n-placeholder="admin.imagesSearchPlaceholder" autocomplete="off">
+          </div>
+          <select id="adminFolderFilter" aria-label="按文件夹筛选" data-i18n-aria-label="admin.imagesFolderFilter">
+            <option value="" data-i18n="admin.imagesAllFolders">全部文件夹</option>
+          </select>
+          <select id="adminSort" aria-label="排序" data-i18n-aria-label="admin.imagesSort">
+            <option value="newest" selected data-i18n="admin.imagesSortNewest">最新修改</option>
+            <option value="folder" data-i18n="admin.imagesSortFolder">按文件夹</option>
+            <option value="name" data-i18n="admin.imagesSortName">按文件名</option>
+            <option value="size" data-i18n="admin.imagesSortSize">按文件大小</option>
+          </select>
+          <select id="adminPageSize" aria-label="每页数量" data-i18n-aria-label="admin.imagesPageSize">
+            <option value="30" data-i18n="admin.imagesPageSize30">每页 30</option>
+            <option value="60" selected data-i18n="admin.imagesPageSize60">每页 60</option>
+            <option value="120" data-i18n="admin.imagesPageSize120">每页 120</option>
+            <option value="200" data-i18n="admin.imagesPageSize200">每页 200</option>
+          </select>
+          <button class="btn btn-ghost" id="adminReload" data-i18n="admin.imagesReload">刷新</button>
+        </div>
+
+        <p class="admin-filter-summary" id="adminFilterSummary" data-i18n="admin.imagesAll">全部图片</p>
+
+        <div class="selection-bar glass" id="selectionBar">
+          <span class="sel-count" id="selCount" data-i18n="admin.imagesNoneSelected">未选择</span>
+          <button class="btn btn-sm sel-more" id="selMore" type="button" aria-controls="selActionsAll" data-i18n="admin.imagesMoreActions">更多操作</button>
+          <div class="sel-actions-secondary" id="selActionsAll">
+            <div class="sel-actions">
+              <button class="btn btn-sm" id="selAllPage" data-i18n="admin.imagesSelectPage">全选本页</button>
+              <button class="btn btn-sm" id="selAllMatch" data-i18n="admin.imagesSelectMatches">全选筛选结果</button>
+              <button class="btn btn-sm" id="selNone" data-i18n="admin.imagesClearSelection">取消选择</button>
+            </div>
+            <div class="sel-actions">
+              <div class="tag-input-wrap">
+                <input type="text" id="tagInput" placeholder="多个标签用逗号分隔" data-i18n-placeholder="admin.imagesTagPlaceholder" aria-label="标签输入" data-i18n-aria-label="admin.imagesTagInput" autocomplete="off">
+                <div class="tag-quick is-hidden" id="tagQuick" aria-label="常用与匹配标签" data-i18n-aria-label="admin.imagesQuickTags"></div>
+              </div>
+              <button class="btn btn-sm btn-primary" id="btnAddTag"><span aria-hidden="true">+</span> <span data-i18n="admin.imagesAddTag">添加标签</span></button>
+              <button class="btn btn-sm btn-danger" id="btnRemoveTag"><span aria-hidden="true">−</span> <span data-i18n="admin.imagesRemoveTag">移除标签</span></button>
+              <input type="text" id="moveInput" placeholder="目标文件夹" data-i18n-placeholder="admin.imagesMoveFolder" aria-label="目标文件夹" data-i18n-aria-label="admin.imagesMoveFolder" list="folderOptions">
+              <input type="text" id="moveExtraTags" placeholder="附加标签（选填）" data-i18n-placeholder="admin.imagesMoveTagsPlaceholder" aria-label="移动时添加的标签" data-i18n-aria-label="admin.imagesMoveTags" autocomplete="off">
+              <datalist id="folderOptions"></datalist>
+              <button class="btn btn-sm" id="btnMove"><span aria-hidden="true">↦</span> <span data-i18n="admin.imagesMove">移动</span></button>
+              <button class="btn btn-sm btn-danger" id="btnDelete"><span data-icon="trash"></span> <span data-i18n="admin.imagesDelete">删除</span></button>
+              <button class="btn btn-sm btn-primary" id="btnUpload"><span aria-hidden="true">+</span> <span data-i18n="admin.imagesUpload">添加图片</span></button>
+              <button class="btn btn-sm" id="btnAutotagSelected" type="button" data-i18n="admin.imagesAutotagSelected">联网溯源打标</button>
+            </div>
+          </div>
+          <p class="form-error" id="adminError" role="alert"></p>
+          <p class="form-ok" id="adminOk" role="status"></p>
+          <details class="upload-report is-hidden" id="uploadReport" open>
+            <summary data-i18n="admin.imagesImportResult">导入结果</summary>
+            <div class="scan-box" id="uploadReportBody"></div>
+          </details>
+        </div>
+
+        <div class="admin-grid" id="adminGrid"></div>
+        <div class="pager" id="adminPager"></div>
+      </div>
+
+      <div class="apanel is-hidden" data-apanel="autotag">
+        <div class="autotag-head">
+          <div class="autotag-subtabs">
+            <button class="atab-sub is-active" id="atSubQueue" type="button" data-i18n="admin.atSubQueue">联网溯源</button>
+            <button class="atab-sub" id="atSubGov" type="button" data-i18n="admin.atSubGov">标签治理</button>
+            <button class="atab-sub" id="atSubBatches" type="button" data-i18n="admin.atSubBatches">撤销记录</button>
+          </div>
+          <div class="row">
+            <span class="worker-pill" id="autotagWorkerState" data-i18n="admin.autotagWorkerOffline">Worker 未连接</span>
+            <button class="btn btn-sm btn-ghost" id="btnAutotagConfigToggle" type="button" data-i18n="admin.autotagConfigToggle">引擎配置</button>
+          </div>
+        </div>
+
+        <div class="card glass is-hidden" id="autotagConfigBox">
+          <div class="form-grid">
+            <label><span data-i18n="admin.autotagSaucenaoKey">SauceNAO 密钥</span> <input id="cfgSaucenaoKey" type="password" autocomplete="off"></label>
+            <label><span data-i18n="admin.autotagPixivCookie">Pixiv Cookie</span> <input id="cfgPixivCookie" type="password" autocomplete="off"></label>
+            <label><span data-i18n="admin.autotagWd14Url">WD14 服务地址</span> <input id="cfgWd14Url" type="url" autocomplete="off"></label>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary btn-sm" id="btnSaveAutotagConfig" type="button" data-i18n="common.save">保存</button>
+            <span class="muted" id="autotagConfigHint" role="status"></span>
+          </div>
+        </div>
+
+        <div id="atPaneQueue">
+          <div class="card glass">
+            <div class="admin-toolbar">
+              <select id="atQuickFolder" aria-label="溯源目录" data-i18n-aria-label="admin.atQuickFolder">
+                <option value="" data-i18n="admin.atQuickAllFolders">全部目录</option>
+              </select>
+              <label><input type="checkbox" id="atQuickUntagged" checked> <span data-i18n="admin.atQuickUntagged">仅未打标</span></label>
+              <label><input type="checkbox" id="atQuickIncludeRestricted"> <span data-i18n="admin.atQuickIncludeRestricted">含隐藏/分级</span></label>
+              <select id="atQuickLimit" aria-label="单次溯源数量" data-i18n-aria-label="admin.atQuickLimit">
+                <option value="10">10</option>
+                <option value="20" selected>20</option>
+                <option value="50">50</option>
+              </select>
+              <button class="btn btn-primary btn-sm" id="btnAtQuickStart" type="button" data-i18n="admin.atQuickStart">开始溯源</button>
+            </div>
+          </div>
+
+          <div class="card glass">
+            <div class="admin-toolbar">
+              <select id="autotagStatusFilter" aria-label="按状态筛选" data-i18n-aria-label="admin.autotagStatusFilter">
+                <option value="all" data-i18n="admin.autotagStatusAll">全部状态</option>
+                <option value="ready" data-i18n="admin.autotagStatusReady" selected>待审阅</option>
+                <option value="queued" data-i18n="admin.autotagStatusQueued">排队中</option>
+                <option value="running" data-i18n="admin.autotagStatusRunning">溯源中</option>
+                <option value="unmatched" data-i18n="admin.autotagStatusUnmatched">未匹配</option>
+                <option value="failed" data-i18n="admin.autotagStatusFailed">失败</option>
+                <option value="applied" data-i18n="admin.autotagStatusApplied">已采纳</option>
+                <option value="rejected" data-i18n="admin.autotagStatusRejected">已拒绝</option>
+              </select>
+              <button class="btn btn-sm" id="btnAutotagReload" type="button" data-i18n="admin.imagesReload">刷新</button>
+              <button class="btn btn-sm btn-primary" id="btnAutotagApplyAll" type="button" data-i18n="admin.autotagApplyAll">全部采纳</button>
+              <button class="btn btn-sm btn-danger" id="btnAutotagRejectAll" type="button" data-i18n="admin.autotagRejectAll">全部拒绝</button>
+              <button class="btn btn-sm" id="btnAutotagClear" type="button" data-i18n="admin.autotagClear">清理队列</button>
+            </div>
+            <div class="autotag-batch-bar">
+              <button class="btn btn-sm" id="btnAutotagSelectAll" type="button" data-i18n="admin.autotagSelectAll">全选</button>
+              <button class="btn btn-sm" id="btnAutotagSelectNone" type="button" data-i18n="admin.autotagSelectNone">取消全选</button>
+              <span class="muted" id="autotagSelectedCount"></span>
+              <div class="autotag-batch-ratings">
+                <span class="muted" data-i18n="admin.autotagBatchRatings">批量附加：</span>
+                <label><input id="atBatchR18" type="checkbox" value="R18">R18</label>
+                <label><input id="atBatchAI" type="checkbox" value="AI">AI</label>
+                <label><input id="atBatchCoser" type="checkbox" value="Coser">Coser</label>
+              </div>
+            </div>
+            <p class="admin-filter-summary" id="autotagQueueSummary" data-i18n="admin.statusNotLoaded">尚未加载</p>
+            <div class="autotag-grid" id="autotagQueueList"></div>
+          </div>
+        </div>
+
+        <div class="is-hidden" id="atPaneGov">
+          <div class="card glass">
+            <div class="admin-toolbar">
+              <input type="search" id="tagGovSearch" placeholder="搜索标签" data-i18n-placeholder="admin.tagGovSearch" aria-label="搜索标签" data-i18n-aria-label="admin.tagGovSearch" autocomplete="off">
+              <label><input type="checkbox" id="tagGovMissingOnly"> <span data-i18n="admin.tagGovMissingOnly">仅显示缺少翻译的标签</span></label>
+              <button class="btn btn-sm" id="btnTagVocabSeed" type="button" data-i18n="admin.tagVocabSeed">导入内置词库</button>
+              <button class="btn btn-sm" id="btnTagCleanupPlan" type="button" data-i18n="admin.tagCleanupPlan">检测脏标签</button>
+              <button class="btn btn-sm" id="btnTagGovReload" type="button" data-i18n="admin.imagesReload">刷新</button>
+            </div>
+            <div class="is-hidden" id="tagCleanupBox"><div class="review-list" id="tagCleanupList"></div></div>
+            <div class="admin-toolbar">
+              <input type="text" id="tagRenameFrom" placeholder="原标签" data-i18n-placeholder="admin.tagRenameFrom" aria-label="原标签" data-i18n-aria-label="admin.tagRenameFrom" autocomplete="off">
+              <input type="text" id="tagRenameTo" placeholder="目标标签" data-i18n-placeholder="admin.tagRenameTo" aria-label="目标标签" data-i18n-aria-label="admin.tagRenameTo" autocomplete="off">
+              <button class="btn btn-sm btn-primary" id="btnTagRename" type="button" data-i18n="admin.tagRename">重命名或合并</button>
+              <button class="btn btn-sm btn-danger" id="btnTagDeleteAll" type="button" data-i18n="admin.tagDeleteAll">从所有图片移除原标签</button>
+            </div>
+            <p class="admin-filter-summary" id="tagGovSummary" data-i18n="admin.statusNotLoaded">尚未加载</p>
+            <div class="tag-gov-table" id="tagGovList"></div>
+            <div class="pager" id="tagGovPager"></div>
+          </div>
+        </div>
+
+        <div class="is-hidden" id="atPaneBatches">
+          <div class="card glass">
+            <button class="btn btn-sm" id="btnTagBatchesReload" type="button" data-i18n="admin.imagesReload">刷新</button>
+            <div class="review-list" id="tagBatchList"></div>
+          </div>
+        </div>
+
+        <p class="form-error" id="autotagError" role="alert"></p>
+        <p class="form-ok" id="autotagOk" role="status"></p>
+      </div>
+
+      <!-- 站点设置（基础信息、背景与公开文案、目录管理） -->
+      <div class="apanel is-hidden" data-apanel="site">
+        <div class="card glass">
+          <h3 data-i18n="admin.siteInfoTitle">站点基础</h3>
+          <div class="form-grid">
+            <label><span data-i18n="admin.siteName">站点名</span> <input type="text" id="setSiteName"></label>
+            <label><span data-i18n="admin.siteNameEn">英文副标题</span> <input type="text" id="setSiteNameEn"></label>
+            <label><span data-i18n="admin.siteTagline">首页标语</span> <input type="text" id="setTagline"></label>
+            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.4" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
+            <label><span data-i18n="admin.sitePageSize">桌面每页图片数</span> <input type="number" id="setPageSize" min="12" max="200"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="setHeroEnabled"> <span data-i18n="admin.siteHeroEnabled">首页显示随机主图</span></label>
+          <div class="row">
+            <button class="btn btn-primary" id="btnSaveSite" data-i18n="admin.siteSave">保存站点设置</button>
+            <button class="btn" id="btnAdminRating" type="button" data-i18n="admin.ratingOpen">站长显示范围</button>
+          </div>
+        </div>
+
+        <div class="card glass">
+          <h3 data-i18n="admin.publicContentTitle">公告、外观与规范</h3>
+          <label><span data-i18n="admin.announcementLabel">首页公告</span> <textarea id="setAnnouncement" rows="4" maxlength="4000" placeholder="留空不自动弹出" data-i18n-placeholder="admin.announcementPlaceholder"></textarea></label>
+          <label><span data-i18n="admin.contactLabel">联系方式</span> <textarea id="setContact" rows="2" maxlength="2000" placeholder="邮箱或群组信息" data-i18n-placeholder="admin.contactPlaceholder"></textarea></label>
+          <button class="btn btn-primary btn-sm" id="btnSavePublicInfo" type="button" data-i18n="admin.publicInfoSave">保存公告与联系方式</button>
+
+          <details class="admin-collapse" id="detailsBackground">
+            <summary data-i18n="admin.backgroundTitle">网站背景</summary>
+            <div class="admin-collapse-body">
+              <div class="bg-preview" id="bgPreview" role="img" aria-label="背景预览" data-i18n-aria-label="admin.backgroundPreview"></div>
+              <div class="row">
+                <label class="btn btn-sm" for="bgUpload">
+                  <span data-icon="upload"></span> <span data-i18n="admin.backgroundUpload">上传背景图</span>
+                  <input type="file" id="bgUpload" accept="image/*" hidden>
+                </label>
+                <button class="btn btn-sm" id="btnPickFromLibrary" type="button" data-i18n="admin.backgroundPick">从图库选择</button>
+                <button class="btn btn-sm btn-danger" id="btnClearBackground" type="button" data-i18n="admin.backgroundClear">移除背景</button>
+              </div>
+              <div class="row slider-row">
+                <label for="bgBlur"><span data-i18n="admin.backgroundBlur">虚化</span> <output id="bgBlurOut">14</output><span data-i18n="admin.backgroundBlurUnit">px</span></label>
+                <input type="range" id="bgBlur" min="0" max="40" step="1">
+              </div>
+              <div class="row slider-row">
+                <label for="bgDim"><span data-i18n="admin.backgroundDim">压暗</span> <output id="bgDimOut">28</output><span data-i18n="admin.backgroundDimUnit">%</span></label>
+                <input type="range" id="bgDim" min="0" max="90" step="1">
+              </div>
+              <h4 data-i18n="admin.backgroundLibrary">背景图库</h4>
+              <div class="bg-list" id="bgList"></div>
+            </div>
+          </details>
+
+          <details class="admin-collapse" id="detailsGuide">
+            <summary data-i18n="admin.guideTitle">使用说明</summary>
+            <div class="admin-collapse-body">
+              <textarea id="setGuide" rows="8" placeholder="留空使用内置说明" data-i18n-placeholder="admin.guidePlaceholder"></textarea>
+              <div class="row-actions">
+                <button class="btn btn-sm" id="btnGuideDefault" type="button" data-i18n="admin.guideFillDefault">填入内置说明</button>
+                <button class="btn btn-sm" id="btnGuideClear" type="button" data-i18n="admin.guideClear">恢复内置</button>
+                <button class="btn btn-primary btn-sm" id="btnSaveGuide" type="button" data-i18n="admin.guideSave">保存说明</button>
+              </div>
+            </div>
+          </details>
+
+          <details class="admin-collapse" id="detailsReviewRules">
+            <summary data-i18n="admin.reviewRulesTitle">审核规范</summary>
+            <div class="admin-collapse-body">
+              <p class="muted" id="reviewRulesState"></p>
+              <label><span data-i18n="admin.reviewTagRules">标签规范</span> <textarea id="setTagRules" rows="3" placeholder="留空使用内置规范" data-i18n-placeholder="admin.reviewRulesPlaceholder"></textarea></label>
+              <label><span data-i18n="admin.reviewUploadRules">上传规范</span> <textarea id="setUploadRules" rows="4" placeholder="留空使用内置规范" data-i18n-placeholder="admin.reviewRulesPlaceholder"></textarea></label>
+              <button class="btn btn-primary btn-sm" id="btnSaveReviewRules" type="button" data-i18n="admin.reviewRulesSave">保存审核规范</button>
+            </div>
+          </details>
+        </div>
+
+        <div class="card glass">
+          <h3 data-i18n="admin.folderSettingsTitle">目录与收录</h3>
+          <div class="folder-table" id="folderTable"></div>
+
+          <details class="admin-collapse" id="detailsIndexScope">
+            <summary data-i18n="admin.indexExcludeTitle">收录排除与空目录清理</summary>
+            <div class="admin-collapse-body">
+              <textarea id="setExclude" rows="3" placeholder="每行一个排除目录，保存后重新索引" data-i18n-placeholder="admin.indexExcludePlaceholder"></textarea>
+              <div class="row">
+                <button class="btn btn-sm" id="btnSaveIndexOptions" type="button" data-i18n="admin.indexScopeSave">保存收录范围</button>
+                <button class="btn btn-sm btn-danger" id="btnCleanEmpty" type="button" data-i18n="admin.indexCleanEmpty">清理空目录</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- 账号管理 -->
+      <div class="apanel is-hidden" data-apanel="users">
+        <div class="card glass">
+          <h3 data-i18n="admin.inviteTitle">限制级内容邀请码</h3>
+          <div class="invite-box">
+            <code class="invite-code" id="inviteCodeValue"><span data-i18n="admin.statusPlaceholder">—</span></code>
+            <button class="btn btn-sm" id="btnCopyInviteCode" type="button" data-i18n="common.copy">复制</button>
+          </div>
+          <p class="muted" id="inviteCodeMeta"><span data-i18n="admin.statusPlaceholder">—</span></p>
+        </div>
+
+        <div class="card glass">
+          <h3 data-i18n="admin.accountsTitle">注册账号</h3>
+          <div class="admin-toolbar">
+            <button class="btn btn-sm" id="btnReloadUsers" type="button" data-i18n="admin.accountsReload">刷新</button>
+            <input type="text" id="userSearch" placeholder="按用户名或简介筛选" data-i18n-placeholder="admin.accountsSearchPlaceholder" aria-label="筛选账号" data-i18n-aria-label="admin.accountsSearchLabel">
+            <span class="muted" id="userCount"><span data-i18n="admin.statusPlaceholder">—</span></span>
+          </div>
+          <p class="form-error" id="userAdminError" role="alert"></p>
+          <p class="form-ok" id="userAdminOk" role="status"></p>
+          <div class="user-table" id="userTable"></div>
+        </div>
+      </div>
+
+      <!-- 安全与维护 -->
+      <div class="apanel is-hidden" data-apanel="security">
+        <div class="card glass">
+          <h3 data-i18n="admin.passwordChangeTitle">修改管理员口令</h3>
+          <form id="pwForm" class="form-grid">
+            <label><span data-i18n="admin.passwordCurrent">当前口令</span> <input type="password" id="pwCurrent" autocomplete="current-password"></label>
+            <label><span data-i18n="admin.passwordNew">新口令（至少 8 位）</span> <input type="password" id="pwNew" autocomplete="new-password"></label>
+            <label><span data-i18n="admin.passwordConfirm">确认新口令</span> <input type="password" id="pwConfirm" autocomplete="new-password"></label>
+            <button class="btn btn-primary" type="submit" data-i18n="admin.passwordChange">修改口令</button>
+            <p class="form-error" id="pwError" role="alert"></p>
+            <p class="form-ok" id="pwOk" role="status"></p>
+          </form>
+        </div>
+
+        <div class="card glass">
+          <h3 data-i18n="admin.trashTitle">回收站</h3>
+          <p class="muted" data-i18n="admin.trashWarning">不会自动清理，清空后不可恢复。</p>
+          <div class="row">
+            <button class="btn btn-sm" id="btnTrashLoad" type="button" data-i18n="admin.trashReload">刷新</button>
+            <button class="btn btn-sm btn-primary" id="btnTrashRestore" type="button" data-i18n="admin.trashRestore">恢复选中</button>
+            <button class="btn btn-sm btn-danger" id="btnTrashEmpty" type="button" data-i18n="admin.trashEmpty">彻底清空</button>
+          </div>
+          <div class="trash-list" id="trashList"></div>
+          <p class="muted" id="trashSummary"><span data-i18n="admin.statusNotLoaded">尚未加载</span></p>
+        </div>
+
+        <div class="card glass">
+          <h3 data-i18n="admin.maintenanceTitle">索引与维护工具</h3>
+
+          <details class="admin-collapse" id="detailsScan">
+            <summary data-i18n="admin.indexStatusTitle">索引状态</summary>
+            <div class="admin-collapse-body">
+              <div class="scan-box" id="scanBox"><span data-i18n="admin.statusPlaceholder">—</span></div>
+              <button class="btn btn-sm" id="btnReindex2" type="button" data-i18n="admin.indexRunNow">立即重新索引</button>
+            </div>
+          </details>
+
+          <details class="admin-collapse" id="detailsReconcile">
+            <summary data-i18n="admin.reconcileTitle">索引对账</summary>
+            <div class="admin-collapse-body">
+              <button class="btn btn-sm" id="btnReconcile" type="button" data-i18n="admin.reconcileRun">立即对账</button>
+              <div class="scan-box" id="reconcileBox"><span data-i18n="admin.reconcileInitial">尚未对账</span></div>
+            </div>
+          </details>
+
+          <details class="admin-collapse" id="detailsMoves">
+            <summary data-i18n="admin.movesTitle">移动日志</summary>
+            <div class="admin-collapse-body">
+              <button class="btn btn-sm" id="btnMoves" type="button" data-i18n="admin.movesReload">刷新日志</button>
+              <div class="scan-box" id="movesBox"><span data-i18n="admin.statusNotLoaded">尚未加载</span></div>
+            </div>
+          </details>
+        </div>
+
+        <!-- 仅本机回环访问时由 admin-site.js 显露，公网/VPS 访问默认隐藏 -->
+        <div class="card glass is-hidden" id="localSyncCard">
+          <h3 data-i18n="admin.syncTitle">同步到本机</h3>
+          <div class="row">
+            <button class="btn btn-sm" id="btnSyncPreview" type="button" data-i18n="admin.syncPreview">查看差异</button>
+            <button class="btn btn-sm" id="btnSyncSettings" type="button" data-i18n="admin.syncSettings">同步设置</button>
+            <button class="btn btn-sm btn-primary" id="btnSyncGallery" type="button" data-i18n="admin.syncGallery">同步图库</button>
+          </div>
+          <p class="muted" id="syncHint"><span data-i18n="admin.syncInitialHint">尚未同步。</span></p>
+          <div class="scan-box is-hidden" id="syncLog"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+  <!-- 申请审核权：M3 Expressive 开关卡片 + 全宽理由文本框 -->
+  <div class="auth-modal is-hidden" id="reviewPermissionModal" role="dialog" aria-modal="true" aria-label="申请审核权" data-i18n-aria-label="review.applyTitle">
+    <div class="auth-backdrop" id="reviewPermissionBackdrop"></div>
+    <div class="auth-card m3-dialog-card glass">
+      <button class="icon-btn auth-close" id="reviewPermissionClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <h2 class="auth-title" data-i18n="review.applyTitle">申请审核权</h2>
+      <p class="auth-hint m3-status-banner" id="reviewPermissionStatus"></p>
+      <div class="m3-switch-list">
+        <label class="m3-switch-card" for="reviewUploadKind">
+          <span class="m3-switch-copy">
+            <strong data-i18n="review.uploadPermission">图片投稿审核</strong>
+            <small data-i18n="review.uploadPermissionHint">审核投稿并直传图片。</small>
+          </span>
+          <input class="m3-switch" type="checkbox" id="reviewUploadKind">
+        </label>
+        <label class="m3-switch-card" for="reviewTagKind">
+          <span class="m3-switch-copy">
+            <strong data-i18n="review.tagPermission">标签审核</strong>
+            <small data-i18n="review.tagPermissionHint">审核标签建议并编辑标签。</small>
+          </span>
+          <input class="m3-switch" type="checkbox" id="reviewTagKind">
+        </label>
+      </div>
+      <div class="field field-textarea"><textarea id="reviewPermissionReason" maxlength="500" rows="4" placeholder="申请理由（至少 5 字）" data-i18n-placeholder="review.reasonMinPlaceholder" aria-label="申请理由" data-i18n-aria-label="review.reasonLabel"></textarea></div>
+      <div class="row-actions"><button class="btn btn-primary" id="reviewPermissionSubmit" data-i18n="review.applyBtn">提交审核权申请</button></div>
+    </div>
+  </div>
+
+  <div class="auth-modal is-hidden" id="moderationModal" role="dialog" aria-modal="true" aria-label="投稿审核" data-i18n-aria-label="review.moderationTitle">
+    <div class="auth-backdrop" id="moderationBackdrop"></div>
+    <div class="auth-card user-panel-card glass">
+      <button class="icon-btn auth-close" id="moderationClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <div class="user-panel-head">
+        <div>
+          <h2 class="auth-title" data-i18n="review.moderationTitle">投稿审核</h2>
+        </div>
+      </div>
+      <p class="auth-hint m3-status-banner" id="moderationStatus"></p>
+      <div class="submission-sections">
+        <section class="submission-section">
+          <h3 class="user-panel-section-title" data-i18n="mine.imageSubmissions">图片投稿</h3>
+          <div class="submission-list" id="moderationUploads"></div>
+        </section>
+        <section class="submission-section">
+          <h3 class="user-panel-section-title" data-i18n="mine.tagSuggestions">标签建议</h3>
+          <div class="submission-list" id="moderationTags"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 显示范围：四个可多选的类别，保存后重新获取列表。
+       R18 与 Coser 需先用邀请码解锁。 -->
+  <div class="auth-modal is-hidden" id="ratingPanel" role="dialog" aria-modal="true" aria-label="显示范围" data-i18n-aria-label="rating.title">
+    <div class="auth-backdrop" id="ratingBackdrop"></div>
+    <div class="auth-card m3-dialog-card rating-card glass">
+      <button class="icon-btn auth-close" id="ratingClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <h2 class="auth-title" data-i18n="rating.title">显示范围</h2>
+      <p class="auth-hint" id="ratingModalSummary" data-i18n="userCenter.defaultRating">当前：默认</p>
+      <p class="auth-hint is-hidden" id="ratingUnrestricted"></p>
+      <p class="auth-hint" data-i18n="rating.scopeHint">可多选且支持重叠：全年龄与 AI 可自由开关，R18 与 Coser 需先用邀请码解锁；未开启的 R18 / Coser 在社区仅显示模糊封面。</p>
+      <div class="rating-locked is-hidden" id="ratingLocked">
+        <p class="auth-hint" data-i18n="rating.inviteSourceHint">在「联系我们」Telegram 群领取当日邀请码。</p>
+        <div class="field"><input type="text" id="unlockCode" placeholder="输入邀请码" data-i18n-placeholder="rating.inviteCodePlaceholder" autocomplete="off" maxlength="16" aria-label="邀请码" data-i18n-aria-label="rating.inviteCodeLabel"></div>
+        <div class="row-actions"><button class="btn btn-primary" id="unlockSubmit" type="button" data-i18n="rating.unlockBtn">解锁</button></div>
+      </div>
+      <div class="rating-options" id="ratingOptions"></div>
+      <div class="row-actions">
+        <button class="btn btn-primary" id="ratingSave" data-i18n="common.save">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 管理端「添加图片」：上传前指定目标文件夹与标签，直接入库、不进审核队列。
+       目标文件夹与标签都用这张表单自己的输入框，刻意不去复用「移动」或「批量标签」的框 ——
+       复用输入框出过一次事故（2026-09-19：移动时把批量标签框里留着的旧目录名又加回每张图）。 -->
+  <div class="auth-modal is-hidden" id="adminUploadModal" role="dialog" aria-modal="true" aria-label="添加图片" data-i18n-aria-label="admin.imagesUpload">
+    <div class="auth-backdrop" id="adminUploadBackdrop"></div>
+    <div class="auth-card upload-card glass">
+      <button class="icon-btn auth-close" id="adminUploadClose" type="button" aria-label="关闭" data-i18n-aria-label="common.close"><span aria-hidden="true" data-i18n="admin.uploadCloseIcon">✕</span></button>
+      <h2 class="auth-title" data-i18n="admin.imagesUpload">添加图片</h2>
+      <p class="auth-hint" data-i18n="admin.uploadDirect">直接入库，文件夹名自动作为标签。</p>
+      <div class="field field-file"><input type="file" id="uploadInput" accept="image/*" multiple aria-label="选择要上传的图片" data-i18n-aria-label="admin.uploadFileLabel"></div>
+      <div class="field"><input type="text" id="adminUploadFolder" list="folderOptions" placeholder="目标目录（如 父/子，留空为根目录）" data-i18n-placeholder="admin.uploadFolderPlaceholder" autocomplete="off" aria-label="目标文件夹" data-i18n-aria-label="admin.imagesMoveFolder"></div>
+      <div class="field"><input type="text" id="adminUploadTags" placeholder="标签（可选，逗号分隔，最多 20 个）" data-i18n-placeholder="admin.uploadTagsPlaceholder" autocomplete="off" aria-label="上传标签" data-i18n-aria-label="admin.uploadTagsLabel"></div>
+      <p class="auth-hint" id="adminUploadSummary"><span data-i18n="admin.uploadNoFiles">未选择文件</span></p>
+      <!-- 进度条放在弹层里：上传期间弹层还开着，放在面板里的进度条会被弹层盖住 -->
+      <div class="upload-progress is-hidden" id="uploadProgress">
+        <div class="upload-bar"><span id="uploadBar"></span></div>
+        <span class="upload-text" id="uploadText"></span>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-ghost" id="adminUploadCancel" type="button" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="adminUploadStart" type="button" data-i18n="admin.uploadStart">开始上传</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 审核规范确认：拿到审核权之后必须先读这里并确认，权限才生效。
+       两道关：正文**划到最底部**之后才开始倒计时，倒计时（5 秒）走完按钮才变彩色可点。
+       头一道是站长特意加的：从打开就计时的话，用户完全可以一眼不看、等 5 秒点掉。
+       这张弹层没有 ✕：出口是下面两颗按钮（「稍后再读」与确认）。 -->
+  <div class="auth-modal is-hidden" id="reviewRulesModal" role="dialog" aria-modal="true" aria-label="审核规范" data-i18n-aria-label="review.rulesTitle">
+    <div class="auth-backdrop" id="reviewRulesBackdrop"></div>
+    <div class="auth-card m3-dialog-card m3-rules-card glass">
+      <h2 class="auth-title" data-i18n="review.rulesTitle">审核规范</h2>
+      <div class="rules-block" id="reviewRulesText"></div>
+      <p class="auth-hint" id="reviewRulesHint"></p>
+      <p class="auth-hint" id="reviewRulesReadHint"></p>
+      <div class="row-actions">
+        <button class="btn btn-ghost" id="reviewRulesLater" data-i18n="review.readLaterBtn">稍后再读</button>
+        <button class="btn btn-primary is-waiting" id="reviewRulesAck" disabled data-i18n="contribute.rulesAckWaiting">请滚动至底部后确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 编辑标签：保存后立即生效 -->
+  <div class="auth-modal is-hidden" id="directTagModal" role="dialog" aria-modal="true" aria-label="编辑标签" data-i18n-aria-label="contribute.editTitle">
+    <div class="auth-backdrop" id="directTagBackdrop"></div>
+    <div class="auth-card glass">
+      <button class="icon-btn auth-close" id="directTagClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <h2 class="auth-title" data-i18n="contribute.editTitle">编辑标签</h2>
+      <p class="auth-hint"><span data-i18n="contribute.targetImageLabel">目标图片：</span> <strong id="directTagImage">—</strong></p>
+      <p class="auth-hint" id="directTagRules"></p>
+      <div class="field"><input type="text" id="directTagInput" placeholder="多个标签用逗号分隔" data-i18n-placeholder="contribute.commaSeparatedTags" aria-label="标签" data-i18n-aria-label="contribute.tagsLabel"></div>
+      <p class="auth-hint" data-i18n="contribute.editRatingHint">保存立即生效；R18、Coser 仅限管理员修改。</p>
+      <p class="auth-hint" id="directTagHint"></p>
+      <div class="row-actions">
+        <button class="btn btn-ghost" id="directTagCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="directTagSubmit" data-i18n="contribute.editBtn">保存标签</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 补充标签：提交后进入审核队列 -->
+  <div class="auth-modal is-hidden" id="tagSuggestModal" role="dialog" aria-modal="true" aria-label="补充标签" data-i18n-aria-label="contribute.suggestTitle">
+    <div class="auth-backdrop" id="tagSuggestBackdrop"></div>
+    <div class="auth-card glass">
+      <button class="icon-btn auth-close" id="tagSuggestClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <h2 class="auth-title" data-i18n="contribute.suggestTitle">补充标签</h2>
+      <p class="auth-hint"><span data-i18n="contribute.targetImageLabel">目标图片：</span> <strong id="tagSuggestImage">—</strong></p>
+      <p class="auth-hint" id="tagSuggestHint"></p>
+      <div class="field"><input type="text" id="tagSuggestInput" placeholder="多个标签用逗号分隔" data-i18n-placeholder="contribute.commaSeparatedTags" aria-label="标签" data-i18n-aria-label="contribute.tagsLabel"></div>
+      <div class="field"><input type="text" id="tagSuggestNote" placeholder="补充说明（可选）" data-i18n-placeholder="contribute.optionalNotePlaceholder" aria-label="补充说明" data-i18n-aria-label="contribute.noteLabel"></div>
+      <div class="row-actions">
+        <button class="btn btn-ghost" id="tagSuggestCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="tagSuggestSubmit" data-i18n="contribute.suggestBtn">提交标签建议</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 申请下架：提交后进入审核队列 -->
+  <div class="auth-modal is-hidden" id="deleteSuggestModal" role="dialog" aria-modal="true" aria-label="申请下架" data-i18n-aria-label="contribute.reportTitle">
+    <div class="auth-backdrop" id="deleteSuggestBackdrop"></div>
+    <div class="auth-card glass">
+      <button class="icon-btn auth-close" id="deleteSuggestClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <h2 class="auth-title" data-i18n="contribute.reportTitle">申请下架</h2>
+      <p class="auth-hint"><span data-i18n="contribute.targetImageLabel">目标图片：</span> <strong id="deleteSuggestImage">—</strong></p>
+      <div class="field field-textarea"><textarea id="deleteSuggestReason" maxlength="500" rows="4" placeholder="下架原因（至少 5 字）" data-i18n-placeholder="contribute.reportReasonMinPlaceholder" aria-label="下架原因" data-i18n-aria-label="contribute.reportReasonLabel"></textarea></div>
+      <div class="row-actions"><button class="btn btn-ghost" id="deleteSuggestCancel" data-i18n="common.cancel">取消</button><button class="btn btn-primary" id="deleteSuggestSubmit" data-i18n="contribute.reportBtn">提交下架申请</button></div>
+    </div>
+  </div>
+
+  <!-- 上传图片：图片名用文件自带的，用户只需要给标签。
+       拿到「图片上传审核权」并且确认过规范的用户多一个目标文件夹输入框，走直接入库那条路；
+       没有权限的人看不到它（is-hidden），提交仍然进待审队列。 -->
+  <div class="auth-modal is-hidden" id="uploadModal" role="dialog" aria-modal="true" aria-label="上传图片" data-i18n-aria-label="contribute.uploadTitle">
+    <div class="auth-backdrop" id="uploadBackdrop"></div>
+    <div class="auth-card upload-card glass">
+      <button class="icon-btn auth-close" id="uploadClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+      <h2 class="auth-title" data-i18n="contribute.uploadTitle">上传图片</h2>
+      <p class="auth-hint" id="uploadIntro" data-i18n="contribute.uploadReviewHint">沿用原文件名，审核通过后公开显示。</p>
+      <div class="field field-file"><input type="file" id="uploadFile" accept="image/*" aria-label="选择图片" data-i18n-aria-label="contribute.uploadFileBtn"></div>
+      <div class="field is-hidden" id="uploadFolderField">
+        <input type="text" id="uploadFolder" list="folderOptions" placeholder="最多两层，如 父/子，留空使用「新增上传」" data-i18n-placeholder="contribute.directUploadFolderPlaceholder" autocomplete="off" aria-label="目标目录" data-i18n-aria-label="contribute.uploadFolderLabel">
+      </div>
+      <p class="auth-hint upload-tag-hint" id="uploadTagHint"></p>
+      <div class="field"><input type="text" id="uploadTags" placeholder="至少一个标签，多个用逗号分隔" data-i18n-placeholder="contribute.uploadTagsCommaPlaceholder" aria-label="标签" data-i18n-aria-label="contribute.tagsLabel"></div>
+      <p class="auth-hint" id="uploadHint"></p>
+      <div class="row-actions">
+        <button class="btn btn-ghost" id="uploadCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="uploadSubmit" data-i18n="contribute.uploadBtn">上传图片</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 用户登录 / 注册 / 找回口令 弹层（支持 QQ / 网易 / Google / 微软 Outlook 邮箱反向收信验证） -->
+<div class="auth-modal is-hidden" id="authModal" role="dialog" aria-modal="true" aria-label="登录或注册" data-i18n-aria-label="auth.dialogLabel">
+  <div class="auth-backdrop" id="authBackdrop"></div>
+  <div class="auth-card auth-card-wide glass">
+    <button class="icon-btn auth-close" id="authClose" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+    <div class="auth-tabs" role="tablist">
+      <button class="auth-tab is-active" data-authtab="login" role="tab" aria-selected="true" data-i18n="auth.tabLogin">登录</button>
+      <button class="auth-tab" data-authtab="register" role="tab" aria-selected="false" data-i18n="auth.tabRegister">注册</button>
+      <button class="auth-tab" data-authtab="reset" role="tab" aria-selected="false" data-i18n="auth.tabReset">找回密码</button>
+    </div>
+
+    <p class="auth-hint" id="authHint" data-i18n="auth.signInHint">登录后可点赞、收藏和投稿。</p>
+
+    <form id="loginFormUser" class="auth-form">
+      <div class="login-mode-switch" role="group" aria-label="登录方式" data-i18n-aria-label="auth.loginModeLabel">
+        <button type="button" class="mode-pill is-active" id="loginModePwd" data-i18n="auth.loginWithPassword">使用密码登录</button>
+        <button type="button" class="mode-pill" id="loginModeMail" data-i18n="auth.loginWithEmailVerification">邮箱验证登录</button>
+      </div>
+
+      <div id="loginPwdFields" class="auth-form-block">
+        <div class="field"><input type="text" id="userLoginName" placeholder="邮箱或用户名" data-i18n-placeholder="auth.emailOrUsernameLabel" autocomplete="username" aria-label="邮箱或用户名" data-i18n-aria-label="auth.emailOrUsernameLabel"></div>
+        <div class="field"><input type="password" id="userLoginPass" placeholder="输入密码" data-i18n-placeholder="auth.passwordPlaceholder" autocomplete="current-password" aria-label="密码" data-i18n-aria-label="auth.passwordLabel"></div>
+        <div class="auth-inline-row">
+          <button type="button" class="link" id="btnGoResetPwd" data-i18n="auth.forgotLink">忘记密码？</button>
+        </div>
+        <button class="btn btn-primary" type="submit" id="userLoginBtn" data-i18n="auth.loginBtn">登录</button>
+      </div>
+
+      <div id="loginMailFields" class="auth-form-block is-hidden">
+        <div class="field-inline-action">
+          <input type="email" id="loginEmailInput" placeholder="输入已注册的邮箱" data-i18n-placeholder="auth.registeredEmailPlaceholder" autocomplete="email" aria-label="邮箱地址" data-i18n-aria-label="auth.emailLabel">
+          <button type="button" class="btn btn-sm" id="loginEmailStartBtn" data-i18n="email.startBtn">获取验证指令</button>
+        </div>
+        <div class="email-verify-box is-hidden" id="loginVerifyBox">
+          <p class="email-verify-tip" data-i18n="email.loginGuide">用该邮箱发送下方验证码，约 10–20 秒自动登录。</p>
+          <div class="email-verify-row">
+            <span data-i18n="email.sendToLabel">收件地址</span>
+            <code id="loginVerifyAddr">verify@akie.dpdns.org</code>
+            <button type="button" class="btn btn-xs" id="loginCopyAddr" data-i18n="common.copy">复制</button>
+          </div>
+          <div class="email-verify-row">
+            <span data-i18n="email.codeLabel">验证码</span>
+            <code id="loginVerifyCode">—</code>
+            <button type="button" class="btn btn-xs" id="loginCopyCode" data-i18n="common.copy">复制</button>
+          </div>
+          <div class="email-verify-actions">
+            <a class="btn btn-sm btn-primary" id="loginMailtoLink" href="#"><span aria-hidden="true">✉</span> <span data-i18n="email.openMailClient">打开邮件客户端发送</span></a>
+            <span class="email-verify-status is-waiting" id="loginVerifyStatus" data-i18n="email.waitingStatus">等待邮件确认…</span>
+          </div>
+        </div>
+      </div>
+    </form>
+
+    <form id="registerFormUser" class="auth-form is-hidden">
+      <div class="email-providers-box" aria-label="支持的邮箱类型" data-i18n-aria-label="email.supportedProvidersLabel">
+        <p class="email-providers-title" data-i18n="email.supportedProvidersHint">仅支持以下邮箱（不支持临时邮箱及 + 别名）</p>
+        <div class="email-provider-list">
+          <span class="email-provider-chip"><strong data-i18n="email.providerQQ">QQ 邮箱</strong><small>@qq.com / @foxmail.com</small></span>
+          <span class="email-provider-chip"><strong data-i18n="email.providerNetEase">网易邮箱</strong><small>@163.com / @126.com / @yeah.net</small></span>
+          <span class="email-provider-chip"><strong data-i18n="email.providerGmail">Gmail</strong><small>@gmail.com</small></span>
+          <span class="email-provider-chip"><strong data-i18n="email.providerOutlook">微软 Outlook</strong><small>@outlook.com / @hotmail.com / @live.com / @msn.com</small></span>
+        </div>
+      </div>
+
+      <div class="field-inline-action">
+        <input type="email" id="userRegEmail" placeholder="输入邮箱地址" data-i18n-placeholder="auth.emailPlaceholder" autocomplete="email" aria-label="邮箱地址" data-i18n-aria-label="auth.emailLabel">
+        <button type="button" class="btn btn-sm" id="regEmailStartBtn" data-i18n="email.startBtn">获取验证指令</button>
+      </div>
+
+      <div class="email-verify-box is-hidden" id="regVerifyBox">
+        <p class="email-verify-tip" data-i18n="email.regGuide">用该邮箱发送下方验证码，约 10–20 秒完成验证。</p>
+        <div class="email-verify-row">
+          <span data-i18n="email.sendToLabel">收件地址</span>
+          <code id="regVerifyAddr">verify@akie.dpdns.org</code>
+          <button type="button" class="btn btn-xs" id="regCopyAddr" data-i18n="common.copy">复制</button>
+        </div>
+        <div class="email-verify-row">
+          <span data-i18n="email.codeLabel">验证码</span>
+          <code id="regVerifyCode">—</code>
+          <button type="button" class="btn btn-xs" id="regCopyCode" data-i18n="common.copy">复制</button>
+        </div>
+        <div class="email-verify-actions">
+          <a class="btn btn-sm btn-primary" id="regMailtoLink" href="#"><span aria-hidden="true">✉</span> <span data-i18n="email.openMailClient">打开邮件客户端发送</span></a>
+          <span class="email-verify-status is-waiting" id="regVerifyStatus" data-i18n="email.waitingStatus">等待邮件确认…</span>
+        </div>
+      </div>
+
+      <div class="field"><input type="text" id="userRegName" placeholder="用户名（3–24 位，中文、字母、数字、_、-）" data-i18n-placeholder="auth.registrationNamePlaceholder" autocomplete="nickname" aria-label="用户名" data-i18n-aria-label="auth.usernameLabel"></div>
+      <div class="field"><input type="password" id="userRegPass" placeholder="新密码（至少 6 位）" data-i18n-placeholder="auth.newPasswordMinPlaceholder" autocomplete="new-password" aria-label="密码" data-i18n-aria-label="auth.passwordLabel"></div>
+      <div class="field"><input type="password" id="userRegPass2" placeholder="再次输入密码" data-i18n-placeholder="auth.confirmPasswordPlaceholder" autocomplete="new-password" aria-label="确认密码" data-i18n-aria-label="auth.confirmPasswordLabel"></div>
+      <button class="btn btn-primary" type="submit" id="userRegBtn" data-i18n="auth.registerAndLoginBtn">注册并登录</button>
+    </form>
+
+    <form id="resetFormUser" class="auth-form is-hidden">
+      <div class="field-inline-action">
+        <input type="email" id="resetEmailInput" placeholder="输入已绑定的邮箱" data-i18n-placeholder="auth.linkedEmailPlaceholder" autocomplete="email" aria-label="邮箱地址" data-i18n-aria-label="auth.emailLabel">
+        <button type="button" class="btn btn-sm" id="resetEmailStartBtn" data-i18n="email.startBtn">获取验证指令</button>
+      </div>
+      <div class="email-verify-box is-hidden" id="resetVerifyBox">
+        <p class="email-verify-tip" data-i18n="email.resetGuide">用绑定邮箱发送下方验证码，约 10–20 秒完成验证。</p>
+        <div class="email-verify-row">
+          <span data-i18n="email.sendToLabel">收件地址</span>
+          <code id="resetVerifyAddr">verify@akie.dpdns.org</code>
+          <button type="button" class="btn btn-xs" id="resetCopyAddr" data-i18n="common.copy">复制</button>
+        </div>
+        <div class="email-verify-row">
+          <span data-i18n="email.codeLabel">验证码</span>
+          <code id="resetVerifyCode">—</code>
+          <button type="button" class="btn btn-xs" id="resetCopyCode" data-i18n="common.copy">复制</button>
+        </div>
+        <div class="email-verify-actions">
+          <a class="btn btn-sm btn-primary" id="resetMailtoLink" href="#"><span aria-hidden="true">✉</span> <span data-i18n="email.openMailClient">打开邮件客户端发送</span></a>
+          <span class="email-verify-status is-waiting" id="resetVerifyStatus" data-i18n="email.waitingStatus">等待邮件确认…</span>
+        </div>
+      </div>
+      <div class="field"><input type="password" id="resetNewPass" placeholder="新密码（至少 6 位）" data-i18n-placeholder="auth.newPasswordMinPlaceholder" autocomplete="new-password" aria-label="新密码" data-i18n-aria-label="auth.newPasswordLabel"></div>
+      <div class="field"><input type="password" id="resetNewPass2" placeholder="再次输入密码" data-i18n-placeholder="auth.confirmPasswordPlaceholder" autocomplete="new-password" aria-label="确认密码" data-i18n-aria-label="auth.confirmPasswordLabel"></div>
+      <button class="btn btn-primary" type="submit" id="resetSubmitBtn" data-i18n="auth.resetAndLoginBtn">重置密码并登录</button>
+    </form>
+
+    <p class="form-error" id="authError" role="alert"></p>
+  </div>
+</div>
+
+<!-- 机房 / 广播 IP 二次人机验证弹层（自研 Google reCAPTCHA 风格 3×3 栅格图像验证，服务端强制校验） -->
+<div class="auth-modal is-hidden" id="humanVerifyModal" role="dialog" aria-modal="true" aria-label="人机验证" data-i18n-aria-label="auth.humanVerifyTitle">
+  <div class="auth-backdrop"></div>
+  <div class="auth-card hv-card glass">
+    <h2 class="auth-title" data-i18n="auth.humanVerifyTitle">人机验证</h2>
+    <p class="hv-risk-badge" id="hvRiskBadge" data-i18n="captcha.defaultReason">检测到当前网络风险较高，请完成人机验证。</p>
+
+    <div class="hv-recaptcha-box">
+      <button type="button" class="hv-checkbox-btn" id="hvCheckboxBtn" aria-pressed="false">
+        <span class="hv-checkbox-box" id="hvCheckboxBox" aria-hidden="true"></span>
+        <span class="hv-checkbox-label" id="hvCheckboxLabel" data-i18n="captcha.notRobot">我不是机器人</span>
+      </button>
+      <div class="hv-brand" aria-hidden="true">
+        <span class="hv-brand-mark"></span>
+        <small data-i18n="captcha.brand">Sakura Shield</small>
+      </div>
+    </div>
+
+    <div class="hv-grid-panel is-hidden" id="hvGridWrap">
+      <div class="hv-grid-head">
+        <span class="hv-grid-sub" data-i18n="captcha.gridPrompt">选择所有包含指定图形的方格</span>
+        <strong class="hv-grid-target" id="hvPromptTarget">—</strong>
+      </div>
+      <div class="hv-grid" id="hvGrid" role="group" aria-label="验证图片九宫格" data-i18n-aria-label="captcha.gridLabel"></div>
+      <div class="hv-grid-foot">
+        <button type="button" class="btn btn-sm btn-ghost" id="hvRefreshBtn"><span aria-hidden="true">↻</span> <span data-i18n="captcha.refreshChallenge">换一组</span></button>
+        <button type="button" class="btn btn-sm hv-verify-btn" id="hvVerifyBtn" data-i18n="captcha.verifyBtn">验证</button>
+      </div>
+    </div>
+
+    <p class="form-error" id="hvError" role="alert"></p>
+    <div class="hv-foot-links">
+      <button type="button" class="link" id="hvLogoutBtn" data-i18n="captcha.logoutBtn">退出登录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 全屏沉浸式灯箱：铺满视口、周边以当前图片模糊氛围色填充，右下保留红心，左下收拢三点展开菜单 -->
+<div class="lightbox is-hidden" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
+  <div class="lb-ambient" id="lbAmbient" aria-hidden="true"></div>
+  <div class="lb-backdrop" id="lbBackdrop"></div>
+  <div class="lb-stage" id="lbStage">
+    <img id="lbImage" alt="">
+  </div>
+  <button class="lb-close lb-fab" id="lbClose" type="button" aria-label="关闭" data-i18n-aria-label="lightbox.close">
+    <span data-icon="close"></span>
+  </button>
+  <button class="lb-nav lb-prev" id="lbPrev" type="button" aria-label="上一张" data-i18n-aria-label="lightbox.prev">‹</button>
+  <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="下一张" data-i18n-aria-label="lightbox.next">›</button>
+  <div class="lb-corner-left">
+    <div class="lb-menu is-hidden" id="lbMenu" role="menu" aria-label="图片操作与详情"></div>
+    <button class="lb-fab lb-menu-btn" id="lbMenuToggle" type="button" aria-haspopup="menu" aria-expanded="false"
+            aria-label="更多操作与图片详情" title="更多操作与图片详情"
+            data-i18n-aria-label="lightbox.moreActions" data-i18n-title="lightbox.moreActions">
+      <span data-icon="moreVertical"></span>
+    </button>
+  </div>
+  <div class="lb-corner-right">
+    <span class="lb-like" id="lbLike"></span>
+  </div>
+</div>
+
+<!-- 图片详情弹层（主页与全屏灯箱共用，查看文件名、目录、分辨率、体积、修改时间、点赞数与标签） -->
+<div class="auth-modal image-detail-modal is-hidden" id="imageDetailModal" role="dialog" aria-modal="true" aria-labelledby="imageDetailTitle">
+  <div class="auth-backdrop" id="imageDetailBackdrop"></div>
+  <div class="auth-card m3-dialog-card glass">
+    <button class="icon-btn auth-close" id="imageDetailClose" type="button" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+    <h2 class="auth-title" id="imageDetailTitle" data-i18n="hero.imageDetails">图片详情</h2>
+    <dl class="image-detail-list" id="imageDetailBody"></dl>
+    <div class="image-detail-tags" id="imageDetailTags"></div>
+    <div class="row-actions">
+      <button class="btn btn-sm btn-ghost" id="imageDetailCopy" type="button" data-i18n="lightbox.copyLink">复制图片链接</button>
+      <button class="btn btn-sm btn-primary" id="imageDetailDone" type="button" data-i18n="common.gotIt">知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- 首页公告、用户文档与联系方式共用的纯文本弹窗。
+     没有 ✕：三个入口共用一颗底部按钮（公告是「♥开始探索♥」，另两个是「知道了」）。
+     站点公告还多一道阅读闸门：正文划到最底部之后才开始 3 秒倒计时，倒计时走完按钮才可点。 -->
+<div class="auth-modal is-hidden" id="siteInfoModal" role="dialog" aria-modal="true" aria-labelledby="siteInfoTitle">
+  <div class="auth-backdrop" id="siteInfoBackdrop"></div>
+  <div class="auth-card glass site-info-card">
+    <h2 class="auth-title" id="siteInfoTitle" data-i18n="siteInfo.announcementTitle">站点公告</h2>
+    <div class="site-info-body" id="siteInfoBody"></div>
+    <!-- TG 群二维码：只在「联系我们」里出现。图片是仓库里的固定文件
+         src/web/img/contact-qr.png（发布后是 wwwroot/img/contact-qr.png），
+         换码只需要替换那一个文件，前端不做任何改动。 -->
+    <div class="site-info-qr is-hidden" id="siteInfoQr">
+      <img id="siteInfoQrImg" src="/img/contact-qr.png" alt="Telegram 群二维码" loading="lazy" aria-label="Telegram 群二维码" data-i18n-aria-label="siteInfo.qrLabel">
+      <p class="site-info-qr-hint" data-i18n="siteInfo.defaultContact">扫码入群获取邀请码。</p>
+    </div>
+    <!-- 版本号与版权说明只在「站点公告」里出现（站长要求：不再另放一个地方）。
+        取值由 app.js 的 APP_VERSION 写入 #appVersion。 -->
+    <p class="site-info-meta is-hidden" id="siteInfoMeta">
+      <span id="appVersion" title="当前版本" data-i18n-title="siteInfo.versionTitle"></span>
+      <span data-i18n="siteInfo.copyrightNotice">版权归原作者所有，侵权或不适宜内容可申请下架。</span>
+    </p>
+    <p class="auth-hint is-hidden" id="siteInfoGateHint"></p>
+    <div class="row-actions"><button class="btn btn-primary" id="siteInfoDone" type="button" data-i18n="common.gotIt">知道了</button></div>
+  </div>
+</div>
+
+<!-- 提示条 -->
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="/i18n/zh-CN.js"></script>
+<script src="/i18n/en-US.js"></script>
+<script src="/js/i18n.js"></script>
+<script src="/js/icons.js"></script>
+<script src="/js/ui.js"></script>
+<script src="/js/api.js"></script>
+<script src="/js/auth.js"></script>
+<script src="/js/petals.js"></script>
+<script src="/js/gallery.js"></script>
+<script src="/js/rank.js"></script>
+<script src="/js/community.js"></script>
+<script src="/js/lightbox.js"></script>
+<script src="/js/review-permission.js"></script>
+<script src="/js/rating.js"></script>
+<script src="/js/contribute.js"></script>
+<script src="/js/userhub.js"></script>
+<script src="/js/admin.js"></script>
+<script src="/js/admin-site.js"></script>
+<script src="/js/admin-review.js"></script>
+<script src="/js/admin-autotag.js"></script>
+<script src="/js/site-info.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>
