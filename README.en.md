@@ -77,4 +77,3 @@ The server binds to `127.0.0.1:8391` by default. When publishing behind a revers
 ## License
 
 - Copyright for all artwork belongs to the respective creators. Deployers are responsible for public visibility and content compliance.
-- No formal license file is included yet; all rights are reserved until one is chosen.
