@@ -1,61 +1,17 @@
-# 行尾策略（重要，改动前先读）
-#
-# 背景：本项目的 PowerShell 脚本对行尾敏感。PowerShell 5.1 在 LF 行尾下可能出现
-# 解析异常（表现为莫名其妙的 Unexpected token，极难定位），所以 .ps1 / .cmd 必须 CRLF。
-# 而仓库全局 core.autocrlf 不会给这些文件兜底，所以在这里显式钉死：
-# 无论克隆者的 git 配置如何，Windows 上检出时这些文件都必须是 CRLF。
-#
-# 说明：git 出于跨平台考虑，text 文件在**仓库内**一律存 LF，eol=crlf 只决定检出时的行尾。
-# 所以用 git ls-files --eol 看到 i/lf + w/crlf 是正常的、也是期望的结果。
-# 不要为此把 git 改成 eol=crlf 入库（会导致跨平台 diff 混乱）。
-
-# Windows 下必须 CRLF 的脚本
-*.ps1   text eol=crlf
-*.cmd   text eol=crlf
-*.bat   text eol=crlf
-
-# 代码与文档统一用 LF（跨平台友好）
-#
-# *.sh 这一行是必须的：Linux 脚本一旦被检出成 CRLF，在服务器上会直接
-# `bad interpreter: /bin/bash^M`。它当前恰好是 LF，但那是运气 —— 换一台
-# core.autocrlf=true 的 Windows 克隆出来就会坏，所以必须在这里钉死。
-*.sh    text eol=lf
-*.cpp   text eol=lf
-*.hpp   text eol=lf
-Makefile text eol=lf
-*.cs    text eol=lf
-*.csproj text eol=lf
-*.json  text eol=lf
-*.config text eol=lf
-*.js    text eol=lf
-*.mjs   text eol=lf
-*.css   text eol=lf
-*.html  text eol=lf
-*.svg   text eol=lf
-*.md    text eol=lf
-*.txt   text eol=lf
-*.yml   text eol=lf
-*.xml   text eol=lf
-
-# git 自己的两个配置文件也要 LF：它们同样是文本，
-# 而且 .gitignore 的解析对行尾敏感（CRLF 会让 `docs/*` 这类模式带上不可见字符）。
+*.cpp            text eol=lf
+*.hpp            text eol=lf
+Makefile         text eol=lf
+*.js             text eol=lf
+*.css            text eol=lf
+*.html           text eol=lf
+*.svg            text eol=lf
+*.json           text eol=lf
+*.md             text eol=lf
 /.gitignore      text eol=lf
 /.gitattributes  text eol=lf
-
-# 二进制文件不要做行尾转换，也不要试图 diff
-*.exe   binary
-*.dll   binary
-*.png   binary
-*.jpg   binary
-*.jpeg  binary
-*.gif   binary
-*.webp  binary
-*.bmp   binary
-*.ico   binary
-*.zip   binary
-
-# 语言统计：把生成物和文档排除在 GitHub 的语言占比之外
-tools/**      linguist-vendored
-
-# 仅将面向使用者的 docs/user/** 标记为 linguist-documentation。
-docs/user/**  linguist-documentation
+*.png            binary
+*.jpg            binary
+*.jpeg           binary
+*.webp           binary
+*.gif            binary
+*.ico            binary
