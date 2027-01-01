@@ -33,6 +33,7 @@
     overview: null,
     backgrounds: [],
     settings: null,
+    settingsLoaded: false,
     scanTimer: null,
     tagCatalog: [],
     inviteCodeText: '',
@@ -45,7 +46,13 @@
 
   async function trySession(notifyIfLost = false) {
     const wasLogged = state.logged;
-    const session = await API.session();
+    let session = null;
+    try {
+      session = await API.session();
+    } catch (err) {
+      toast(err?.message || t('api.requestFailedStatus', { status: err?.status || 0 }), 'err');
+      return false;
+    }
     if (session) {
       state.logged = true;
       $('adminLock').classList.add('is-hidden');
@@ -95,6 +102,7 @@
     'tagGovSearch', 'tagGovMissingOnly', 'tagRenameFrom', 'tagRenameTo',
     'atBatchR18', 'atBatchAI', 'atBatchCoser', 'setNoTagFolders',
     'cfgSaucenaoKey', 'cfgPixivCookie', 'cfgWd14Url',
+    'setSiteAccessPassword', 'setSiteAccessHint', 'setEncryptRestrictedMedia', 'setStripRestrictedMetadata',
   ];
 
   /**
@@ -116,6 +124,10 @@
       if (el.type === 'checkbox') el.checked = false;
       else el.value = '';
     }
+    if ($('setSiteAccessMode')) $('setSiteAccessMode').value = 'off';
+    if ($('setHideFromSearch')) $('setHideFromSearch').checked = true;
+    if ($('setEncryptRestrictedMedia')) $('setEncryptRestrictedMedia').checked = false;
+    if ($('setStripRestrictedMetadata')) $('setStripRestrictedMetadata').checked = true;
 
     const texts = {
       adminSummary: '—',
@@ -527,6 +539,109 @@
       }
     });
     actions.appendChild(normalize);
+
+    const lockBtn = document.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.className = 'btn btn-sm' + (folder.isLocked ? ' btn-primary' : '');
+    lockBtn.textContent = folder.isLocked
+      ? t('admin.folderLockManage', {}, '已加密 · 管理')
+      : t('admin.folderLockSet', {}, '加密');
+    lockBtn.addEventListener('click', () => openFolderLockAdminModal(folder));
+    actions.appendChild(lockBtn);
+  }
+
+  let editingLockFolder = null;
+  let lastLockAdminTrigger = null;
+
+  function closeFolderLockAdminModal() {
+    $('folderLockAdminModal')?.classList.add('is-hidden');
+    editingLockFolder = null;
+    UI.syncModalScroll();
+    if (lastLockAdminTrigger && lastLockAdminTrigger.isConnected) lastLockAdminTrigger.focus();
+    lastLockAdminTrigger = null;
+  }
+
+  function bindFolderLockAdminModal() {
+    const form = $('folderLockAdminForm');
+    if (!form || form.dataset.bound) return;
+    form.dataset.bound = '1';
+    $('folderLockAdminClose')?.addEventListener('click', closeFolderLockAdminModal);
+    $('folderLockAdminCancel')?.addEventListener('click', closeFolderLockAdminModal);
+    $('folderLockAdminBackdrop')?.addEventListener('click', closeFolderLockAdminModal);
+    $('folderLockAdminRemove')?.addEventListener('click', async () => {
+      if (!editingLockFolder) return;
+      const err = $('folderLockAdminError');
+      const removeBtn = $('folderLockAdminRemove');
+      const saveBtn = $('folderLockAdminSubmit');
+      err.textContent = '';
+      removeBtn.disabled = true;
+      saveBtn.disabled = true;
+      try {
+        const name = editingLockFolder.name;
+        await API.setFolderLock(name, false);
+        closeFolderLockAdminModal();
+        toast(t('admin.folderLockRemoved', { folder: name }, `已取消「${name}」加密。`), 'ok');
+        await loadOverview();
+        notifyLibraryChanged('admin');
+      } catch (e) {
+        err.textContent = e.message;
+      } finally {
+        removeBtn.disabled = false;
+        saveBtn.disabled = false;
+      }
+    });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!editingLockFolder) return;
+      const pwInput = $('folderLockAdminPassword');
+      const hintInput = $('folderLockAdminHint');
+      const err = $('folderLockAdminError');
+      const saveBtn = $('folderLockAdminSubmit');
+      const removeBtn = $('folderLockAdminRemove');
+      const pw = pwInput.value.trim();
+      const hint = hintInput.value.trim();
+      err.textContent = '';
+      if ((!editingLockFolder.isLocked && !pw) || (pw && (pw.length < 4 || pw.length > 128))) {
+        err.textContent = t('admin.folderLockPasswordLengthErr', {}, '目录密码长度需在 4 到 128 个字符之间');
+        pwInput.focus();
+        return;
+      }
+      saveBtn.disabled = true;
+      if (removeBtn) removeBtn.disabled = true;
+      try {
+        const name = editingLockFolder.name;
+        await API.setFolderLock(name, true, pw, hint);
+        closeFolderLockAdminModal();
+        toast(t('admin.folderLockUpdated', { folder: name }, `已更新「${name}」加密设置。`), 'ok');
+        await loadOverview();
+        notifyLibraryChanged('admin');
+      } catch (e) {
+        err.textContent = e.message;
+      } finally {
+        saveBtn.disabled = false;
+        if (removeBtn) removeBtn.disabled = false;
+      }
+    });
+  }
+
+  function openFolderLockAdminModal(folder) {
+    const modal = $('folderLockAdminModal');
+    if (!modal) return;
+    bindFolderLockAdminModal();
+    editingLockFolder = folder;
+    lastLockAdminTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    $('folderLockAdminTitle').textContent = t('admin.folderLockModalTitleWithName', { folder: folder.name }, `配置「${folder.name}」加密`);
+    const pwInput = $('folderLockAdminPassword');
+    pwInput.value = '';
+    pwInput.placeholder = folder.isLocked
+      ? t('admin.siteAccessPasswordPlaceholder', {}, '留空则保留原口令')
+      : t('admin.folderLockPasswordPlaceholder', {}, '至少 4 位字符');
+    $('folderLockAdminHint').value = folder.lockHint || '';
+    $('folderLockAdminError').textContent = '';
+    $('folderLockAdminRemove')?.classList.toggle('is-hidden', !folder.isLocked);
+    modal.classList.remove('is-hidden');
+    UI.syncModalScroll();
+    pwInput.focus();
   }
 
   /**
@@ -1439,9 +1554,15 @@
 
       try {
         state.settings = await API.settings();
+        state.settingsLoaded = true;
         Admin._site.fillSiteForm(state.settings);
       } catch (err) {
-        if (err?.status !== 401) console.warn('[admin] settings preload failed:', err);
+        state.settingsLoaded = false;
+        Admin._site.setSettingsReady?.(false);
+        if (err?.status !== 401) {
+          console.warn('[admin] settings preload failed:', err);
+          toast(err?.message || t('siteInfo.settingsLoadFailed'), 'err');
+        }
       }
 
       await trySession();
@@ -1462,9 +1583,15 @@
     async refreshSettingsForm() {
       try {
         state.settings = await API.settings();
+        state.settingsLoaded = true;
         Admin._site.fillSiteForm(state.settings);
       } catch (err) {
-        if (err?.status !== 401) console.warn('[admin] settings preload failed:', err);
+        state.settingsLoaded = false;
+        Admin._site.setSettingsReady?.(false);
+        if (err?.status !== 401) {
+          console.warn('[admin] settings preload failed:', err);
+          toast(err?.message || t('siteInfo.settingsLoadFailed'), 'err');
+        }
       }
       await Admin._site.refreshReviewRules();
     },

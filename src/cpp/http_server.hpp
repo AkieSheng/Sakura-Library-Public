@@ -40,6 +40,7 @@ struct Response {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     std::string file_path; // 非空时直接零拷贝/分块流式发送文件
+    int64_t head_content_length = -1; // HEAD 响应显式长度（>=0 时免读全量 body）
 
     void set_header(const std::string& k, const std::string& v);
     void add_header(const std::string& k, const std::string& v);

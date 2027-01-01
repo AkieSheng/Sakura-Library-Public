@@ -440,6 +440,7 @@
           });
           label.append(moveEnabled, moveText);
           moveRow.append(label, targetFolder, select);
+          UI.enhanceSelect?.(select);
           body.append(moveRow);
         }
         if ((status === 'unmatched' || !suggestedVocab?.length) && item.rawTags?.length) {
@@ -452,6 +453,7 @@
           }
           category.value = 'character';
           rawRow.append(category);
+          UI.enhanceSelect?.(category);
           for (const tag of item.rawTags.slice(0, 12)) {
             const pill = el('button', 'btn btn-sm autotag-raw-pill', tag);
             pill.type = 'button';
@@ -576,6 +578,7 @@
         });
         state.editingKey = ''; await loadVocab(); notifyLibraryChanged('autotag');
       })), btn('admin.tagGovCancel', () => { state.editingKey = ''; renderVocab(); }));
+      UI.enhanceSelect?.(categorySelect);
       list.append(edit);
     }
     const go = (offset) => { state.govPage += offset; renderVocab(); };

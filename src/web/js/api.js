@@ -12,6 +12,92 @@
     else sessionStorage.removeItem('csrf');
   }
 
+  function looksLikeHtml(text, contentType) {
+    const ct = String(contentType || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/xhtml')) return true;
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return false;
+    return /^(?:<!doctype|<html|<head|<body|<div|<script|<title|<!--)/i.test(trimmed) ||
+      /<\/(?:html|body|div|script|head)>/i.test(trimmed);
+  }
+
+  function isCloudflareChallenge(status, contentType, payload, getHeader) {
+    if (getHeader('X-Sakura-Challenge-Required') === '1') return true;
+    if (status === 403 && payload && typeof payload === 'object' && payload.challengeRequired === true) return true;
+    if ((status === 403 || status === 503) && String(getHeader('Cf-Mitigated') || '').toLowerCase() === 'challenge') {
+      return true;
+    }
+    return status === 403 && !String(contentType || '').toLowerCase().includes('application/json') &&
+      typeof payload === 'string' &&
+      (payload.includes('challenges.cloudflare.com') || payload.includes('Just a moment') || payload.includes('_cf_chl_opt'));
+  }
+
+  function isCloudflareWafBlock(status, contentType, payload) {
+    return status === 403 && !String(contentType || '').toLowerCase().includes('application/json') &&
+      typeof payload === 'string' &&
+      (payload.includes('blocked_why_headline') || payload.includes('cf-error-details') ||
+        payload.includes('Sorry, you have been blocked') || payload.includes('Attention Required! | Cloudflare'));
+  }
+
+  function triggerChallengeReload() {
+    const now = Date.now();
+    const lastReload = Number(sessionStorage.getItem('sakura_cf_reload_at') || '0');
+    const winStart = Number(sessionStorage.getItem('sakura_cf_reload_win') || '0');
+    let count = Number(sessionStorage.getItem('sakura_cf_reload_cnt') || '0');
+    if (now - winStart > 60000) {
+      count = 0;
+      sessionStorage.setItem('sakura_cf_reload_win', String(now));
+    }
+    if (now - lastReload > 10000 && count < 2) {
+      sessionStorage.setItem('sakura_cf_reload_at', String(now));
+      sessionStorage.setItem('sakura_cf_reload_cnt', String(count + 1));
+      if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
+    }
+  }
+
+  // 将非 JSON / 边缘网关 HTML（Cloudflare WAF 403、地域 451、5xx 错误页）转为简短可读文案，
+  // 杜绝把整页 HTML 源码与访客 IP 吐进 Toast 遮蔽全屏。
+  function formatHttpError(status, contentType, payload, fallbackKey) {
+    if (payload && typeof payload === 'object' && typeof payload.error === 'string' && payload.error.trim()) {
+      return payload.error.trim();
+    }
+    if (status === 451) return t('api.geoBlocked');
+    if (isCloudflareWafBlock(status, contentType, payload)) return t('api.blockedByWaf');
+    if (status === 429) return t('api.rateLimited');
+    if (status >= 502 && status <= 526) return t('api.serviceUnavailable', { status });
+    if (typeof payload === 'string') {
+      if (looksLikeHtml(payload, contentType)) {
+        return status === 403 ? t('api.blockedByWaf') : t(fallbackKey, { status });
+      }
+      const clean = payload.replace(/\s+/g, ' ').trim();
+      if (clean && clean.length <= 160) return clean;
+    }
+    return t(fallbackKey, { status });
+  }
+
+  function dispatchAuthSignals(status, payload) {
+    // 管理会话失效只能由服务端明确标记 sessionLost=true，不能仅凭“/api/admin 返回 401”推断。
+    // 原因是 401 同时覆盖多种正常场景：会话探测未登录、管理员登录口令错误、修改口令时当前口令错误。
+    // 这些场景都不代表“一个已经确认存在的管理员会话刚刚失效”，因此不能触发全站失效提示或清空管理状态。
+    // CSRF 失败仍是 403；管理面网络边界仍是 404，两者都不会触发本事件。
+    if (status === 401 && payload && payload.sessionLost === true) {
+      // 只有前端自己已经确认过“当前存在管理员会话”时，401 才能升级成全局会话失效事件。
+      // 服务端只能看到“这一次请求没有有效管理员会话”，它不知道前端之前是否真的登录过。
+      // 普通用户/游客若因竞态或误调用碰到受保护的管理接口，也可能拿到 sessionLost；
+      // 这时绝不能在全站弹“登录状态已失效”。
+      const hadConfirmedAdminSession = authenticated === true;
+      setCsrf('');
+      authenticated = false;
+      if (hadConfirmedAdminSession) {
+        document.dispatchEvent(new CustomEvent('admin:session-lost'));
+      }
+    }
+
+    if (status === 403 && payload && payload.needHumanVerify === true) {
+      document.dispatchEvent(new CustomEvent('user:human-verify-required', { detail: payload }));
+    }
+  }
+
   async function request(path, options = {}) {
     const opts = Object.assign({ credentials: 'same-origin', cache: 'no-store' }, options);
     opts.headers = Object.assign({}, opts.headers);
@@ -24,6 +110,7 @@
 
     const res = await fetch(path, opts);
     const type = res.headers.get('content-type') || '';
+    const getHeader = (name) => res.headers.get(name) || '';
     let payload = null;
     if (type.includes('application/json')) {
       payload = await res.json().catch(() => null);
@@ -34,53 +121,25 @@
     if (!res.ok) {
       // 若源站检测到高危 IP 属性突变或 Cloudflare 质询拦截，平滑刷新以重新触发验证；
       // 10s 冷却 + 60s 内最多自动刷新 2 次，防止边缘/Cookie 异常导致无限闪屏死循环。
-      const challengeHeader = res.headers.get('X-Sakura-Challenge-Required') === '1';
-      const challengeJson = res.status === 403 && payload && payload.challengeRequired === true;
-      const cfHtmlChallenge = res.status === 403 && !type.includes('application/json') &&
-          typeof payload === 'string' && (payload.includes('challenges.cloudflare.com') || payload.includes('Just a moment'));
-      if (challengeHeader || challengeJson || cfHtmlChallenge) {
-        const now = Date.now();
-        const lastReload = Number(sessionStorage.getItem('sakura_cf_reload_at') || '0');
-        const winStart = Number(sessionStorage.getItem('sakura_cf_reload_win') || '0');
-        let count = Number(sessionStorage.getItem('sakura_cf_reload_cnt') || '0');
-        if (now - winStart > 60000) {
-          count = 0;
-          sessionStorage.setItem('sakura_cf_reload_win', String(now));
-        }
-        if (now - lastReload > 10000 && count < 2) {
-          sessionStorage.setItem('sakura_cf_reload_at', String(now));
-          sessionStorage.setItem('sakura_cf_reload_cnt', String(count + 1));
-          location.reload();
-        }
-        throw new Error((payload && payload.error) || t('api.challengeIncomplete'));
+      if (isCloudflareChallenge(res.status, type, payload, getHeader)) {
+        triggerChallengeReload();
+        const challengeErr = new Error((payload && typeof payload === 'object' && payload.error) || t('api.challengeIncomplete'));
+        challengeErr.status = res.status;
+        challengeErr.payload = payload;
+        throw challengeErr;
       }
-      const message = (payload && payload.error) || (typeof payload === 'string' && payload) || t('api.requestFailedStatus', { status: res.status });
+      const message = formatHttpError(res.status, type, payload, 'api.requestFailedStatus');
       const error = new Error(message);
       error.status = res.status;
       error.payload = payload;
-
-      // 管理会话失效只能由服务端明确标记 sessionLost=true，不能仅凭“/api/admin 返回 401”推断。
-      // 原因是 401 同时覆盖多种正常场景：会话探测未登录、管理员登录口令错误、修改口令时当前口令错误。
-      // 这些场景都不代表“一个已经确认存在的管理员会话刚刚失效”，因此不能触发全站失效提示或清空管理状态。
-      // CSRF 失败仍是 403；管理面网络边界仍是 404，两者都不会触发本事件。
-      if (res.status === 401 && payload && payload.sessionLost === true) {
-        // 只有前端自己已经确认过“当前存在管理员会话”时，401 才能升级成全局会话失效事件。
-        // 服务端只能看到“这一次请求没有有效管理员会话”，它不知道前端之前是否真的登录过。
-        // 普通用户/游客若因竞态或误调用碰到受保护的管理接口，也可能拿到 sessionLost；
-        // 这时绝不能在全站弹“登录状态已失效”。
-        const hadConfirmedAdminSession = authenticated === true;
-        setCsrf('');
-        authenticated = false;
-        if (hadConfirmedAdminSession) {
-          document.dispatchEvent(new CustomEvent('admin:session-lost'));
-        }
-      }
-
-      if (res.status === 403 && payload && payload.needHumanVerify === true) {
-        document.dispatchEvent(new CustomEvent('user:human-verify-required', { detail: payload }));
-      }
-
+      dispatchAuthSignals(res.status, payload);
       throw error;
+    }
+    if (path.startsWith('/api/') && res.status !== 204 && !type.includes('application/json') &&
+        typeof payload === 'string' && looksLikeHtml(payload, type)) {
+      const htmlErr = new Error(t('api.unexpectedResponse'));
+      htmlErr.status = res.status;
+      throw htmlErr;
     }
     if (path === '/api/visitor/settings') {
       try {
@@ -128,11 +187,34 @@
     images: (params) => request('/api/visitor/images' + qs(params)),
     series: (folder) => request('/api/visitor/series' + qs({ folder })),
     random: (params) => request('/api/visitor/random' + qs(params)),
+    siteUnlock: (password) => request('/api/visitor/site-unlock', { method: 'POST', body: { password } }),
+    siteLock: () => request('/api/visitor/site-lock', { method: 'POST', body: {} }).finally(() => window.SakuraMedia && SakuraMedia.clear()),
+    folderUnlock: (folder, password) => request('/api/visitor/folder-unlock', { method: 'POST', body: { folder, password } }),
+    folderLock: (folder) => request('/api/visitor/folder-lock', { method: 'POST', body: folder ? { folder } : {} }).finally(() => window.SakuraMedia && SakuraMedia.clear()),
+    mediaKey: () => request('/api/visitor/media-key'),
 
-    /** 图片地址：缩略图优先高压缩 WebP（/img/{id}/{w}.webp），原图 /img/{id} 始终保留原始无损分辨率。 */
-    imageUrl: (id, width) => width
-      ? `/img/${encodeURIComponent(id)}/${width}.${thumbExt}`
-      : `/img/${encodeURIComponent(id)}`,
+    /** 图片地址：兼容字符串 id 或卡片对象；受限图自动透传短期会话绑定签名（?exp=...&sig=...）。 */
+    imageUrl: (itemOrId, width) => {
+      const isObj = itemOrId && typeof itemOrId === 'object';
+      const id = isObj ? itemOrId.id : itemOrId;
+      if (id == null || id === '') return '';
+      const base = width
+        ? `/img/${encodeURIComponent(id)}/${width}.${thumbExt}`
+        : `/img/${encodeURIComponent(id)}`;
+      if (!isObj) return base;
+      if (Number(itemOrId.mediaExp) > 0 && typeof itemOrId.mediaSig === 'string' && itemOrId.mediaSig) {
+        return `${base}?exp=${encodeURIComponent(itemOrId.mediaExp)}&sig=${encodeURIComponent(itemOrId.mediaSig)}`;
+      }
+      const sample = itemOrId.full || itemOrId.thumb || itemOrId.small || '';
+      const qIdx = typeof sample === 'string' ? sample.indexOf('?') : -1;
+      if (qIdx >= 0) {
+        const sp = new URLSearchParams(sample.slice(qIdx + 1));
+        const exp = sp.get('exp');
+        const sig = sp.get('sig');
+        if (exp && sig) return `${base}?exp=${encodeURIComponent(exp)}&sig=${encodeURIComponent(sig)}`;
+      }
+      return base;
+    },
     // 背景图地址由服务端给（/api/visitor/settings 的 backgroundUrl 与首页引导数据里的
     // background.small / background.large，形如 /bg/{id}/{width}.jpg），前端不自己拼：
     // 这里原先有一个 backgroundUrl(id) 构造函数指向 /api/visitor/background/{id}，
@@ -141,7 +223,10 @@
     // ---- 普通用户 ----
     userSession: async () => {
       try { return await request('/api/user/session'); }
-      catch (err) { return { authenticated: false }; }
+      catch (err) {
+        if (err && (err.status === 401 || err.status === 403 || err.status === 404)) return { authenticated: false };
+        throw err;
+      }
     },
     register: (username, password, confirmPassword, email, challengeId) =>
       request('/api/user/register', {
@@ -172,8 +257,12 @@
     captchaNew: () => request('/api/user/captcha/new', { method: 'POST' }),
     captchaVerify: (challengeId, selected, powNonce) =>
       request('/api/user/captcha/verify', { method: 'POST', body: { challengeId, selected, powNonce } }),
-    /** 点赞/取消点赞（切换） */
-    toggleLike: (id) => request('/api/user/like', { method: 'POST', body: { id } }),
+    /** 点赞/取消点赞（切换），携带自定义写操作头防跨站诱导。 */
+    toggleLike: (id) => request('/api/user/like', {
+      method: 'POST',
+      headers: { 'X-Review-Action': '1' },
+      body: { id },
+    }),
     /** 批量取赞数 + 我赞过哪些 */
     likesOf: (ids) => request('/api/user/likes' + qs({ ids: (ids || []).join(',') })),
     leaderboard: (page, pageSize) => request('/api/user/leaderboard' + qs({ page, pageSize })),
@@ -279,7 +368,8 @@
       } catch (err) {
         setCsrf('');
         authenticated = false;
-        return null;
+        if (err && (err.status === 401 || err.status === 403 || err.status === 404)) return null;
+        throw err;
       }
     },
 
@@ -376,13 +466,29 @@
           if (onProgress && e.lengthComputable) onProgress(e.loaded / e.total);
         };
         xhr.onload = () => {
+          const type = (xhr.getResponseHeader && xhr.getResponseHeader('content-type')) || '';
+          const getHeader = (name) => (xhr.getResponseHeader && xhr.getResponseHeader(name)) || '';
           let payload = null;
           try { payload = JSON.parse(xhr.responseText); } catch (_) { payload = xhr.responseText; }
-          if (xhr.status >= 200 && xhr.status < 300) resolve(payload);
-          else {
-            const err = new Error((payload && payload.error) || t('api.uploadFailedStatus', { status: xhr.status }));
+          if (xhr.status >= 200 && xhr.status < 300) {
+            if (typeof payload === 'string' && looksLikeHtml(payload, type)) {
+              const htmlErr = new Error(t('api.unexpectedResponse'));
+              htmlErr.status = xhr.status;
+              reject(htmlErr);
+              return;
+            }
+            resolve(payload);
+          } else if (isCloudflareChallenge(xhr.status, type, payload, getHeader)) {
+            triggerChallengeReload();
+            const err = new Error((payload && typeof payload === 'object' && payload.error) || t('api.challengeIncomplete'));
             err.status = xhr.status;
             err.payload = payload;
+            reject(err);
+          } else {
+            const err = new Error(formatHttpError(xhr.status, type, payload, 'api.uploadFailedStatus'));
+            err.status = xhr.status;
+            err.payload = payload;
+            dispatchAuthSignals(xhr.status, payload);
             reject(err);
           }
         };
@@ -404,6 +510,12 @@
       request('/api/admin/folders/visibility', { method: 'POST', body: { targetFolder: folder, extraTags: visible ? ['visible'] : [] } }),
     setSeriesFolder: (folder, enabled) =>
       request('/api/admin/folders/series', { method: 'POST', body: { folder, enabled } }),
+    setFolderLock: (folder, enabled, password = '', hint = undefined) => {
+      const body = { folder, enabled: !!enabled };
+      if (password) body.password = password;
+      if (typeof hint === 'string') body.hint = hint;
+      return request('/api/admin/folders/lock', { method: 'POST', body });
+    },
     normalizeFolderNames: (folder, prefix = '', dryRun = true) =>
       request('/api/admin/folders/normalize-names', { method: 'POST', body: { folder, prefix, dryRun } }),
     renameMergeFolder: (from, to, dryRun = true) =>
@@ -470,4 +582,196 @@
       return request('/api/visitor/images' + qs(q));
     },
   };
+
+  // 受限媒体应用层 AES-256-GCM 内存解密与 Blob URL 有界生命周期回收（零第三方依赖）
+  const RASTER_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/bmp']);
+  const sanitizeImageMime = (raw) => {
+    const clean = String(raw || '').split(';', 1)[0].trim().toLowerCase();
+    return RASTER_MIMES.has(clean) ? clean : 'application/octet-stream';
+  };
+  const b64urlToBytes = (str) => {
+    const pad = String(str).replace(/-/g, '+').replace(/_/g, '/');
+    const full = pad + '='.repeat((4 - (pad.length % 4)) % 4);
+    const bin = atob(full);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+  const MAX_BLOB_CACHE = 160;
+  let encEpoch = 0;
+  let encKeyPromise = null;
+  let encKeyFetchedAt = 0;
+  let lastViewerKey = '';
+  const blobCache = new Map();
+  const deferredRevokes = [];
+  const inFlight = new Map();
+
+  const isUrlMounted = (url) => {
+    if (!url || !document || typeof document.querySelectorAll !== 'function') return false;
+    const imgs = document.querySelectorAll('img');
+    for (let i = 0; i < imgs.length; i += 1) {
+      if (imgs[i].getAttribute('src') === url) return true;
+    }
+    const amb = document.getElementById('lbAmbient');
+    if (amb && amb.style && String(amb.style.backgroundImage || '').includes(url)) return true;
+    return false;
+  };
+
+  const revokeUrlSafe = (url) => {
+    if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+  };
+
+  const touchBlob = (cacheKey, url) => {
+    if (blobCache.has(cacheKey)) blobCache.delete(cacheKey);
+    blobCache.set(cacheKey, url);
+    while (blobCache.size > MAX_BLOB_CACHE) {
+      const oldestKey = blobCache.keys().next().value;
+      const oldestUrl = blobCache.get(oldestKey);
+      blobCache.delete(oldestKey);
+      if (oldestUrl) {
+        if (isUrlMounted(oldestUrl)) deferredRevokes.push(oldestUrl);
+        else revokeUrlSafe(oldestUrl);
+      }
+    }
+    return url;
+  };
+
+  const getMediaCryptoKey = (myEpoch) => {
+    const now = Date.now();
+    if (encKeyPromise && now - encKeyFetchedAt < 15 * 60 * 1000) return encKeyPromise;
+    encKeyFetchedAt = now;
+    const p = window.API.mediaKey().then(async (data) => {
+      if (myEpoch !== encEpoch) return null;
+      if (!data || !data.enabled || typeof data.key !== 'string' || !data.key) {
+        encKeyPromise = null;
+        return null;
+      }
+      return window.crypto.subtle.importKey(
+        'raw',
+        b64urlToBytes(data.key),
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+    }).catch(() => {
+      if (myEpoch === encEpoch) encKeyPromise = null;
+      return null;
+    });
+    encKeyPromise = p;
+    return p;
+  };
+
+  const decryptBuffer = async (buf, mimeHint, myEpoch = encEpoch) => {
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength < 32 || bytes[0] !== 0x53 || bytes[1] !== 0x4b || bytes[2] !== 0x47 || bytes[3] !== 0x31) {
+      throw new Error('Invalid encrypted media envelope');
+    }
+    const key = await getMediaCryptoKey(myEpoch);
+    if (!key || myEpoch !== encEpoch) throw new Error('Media decryption key unavailable');
+    const iv = bytes.subarray(4, 16);
+    const ctAndTag = bytes.subarray(16);
+    const plain = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength: 128 }, key, ctAndTag);
+    return new Blob([plain], { type: sanitizeImageMime(mimeHint) });
+  };
+
+  const fetchAndDecryptToBlobUrl = async (url, cacheKey, requireEncrypted) => {
+    if (blobCache.has(cacheKey)) return touchBlob(cacheKey, blobCache.get(cacheKey));
+    if (inFlight.has(cacheKey)) return inFlight.get(cacheKey);
+    const myEpoch = encEpoch;
+    const task = (async () => {
+      const fetchUrl = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'enc=1';
+      const res = await fetch(fetchUrl, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'X-Sakura-Accept-Enc': '1' },
+      });
+      if (!res.ok) {
+        let msg = 'HTTP ' + res.status;
+        if (res.status === 429) {
+          const body = await res.json().catch(() => null);
+          const retry = res.headers.get('retry-after');
+          msg = (body && body.error) || t('api.rateLimited');
+          if (retry) msg += ` (${retry}s)`;
+        }
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      const encHdr = res.headers.get('x-sakura-enc');
+      if (requireEncrypted && encHdr !== 'aes-256-gcm-v1') {
+        throw new Error('Expected encrypted media payload');
+      }
+      const buf = await res.arrayBuffer();
+      const blob = encHdr === 'aes-256-gcm-v1'
+        ? await decryptBuffer(buf, res.headers.get('x-sakura-mime'), myEpoch)
+        : new Blob([buf], { type: sanitizeImageMime(res.headers.get('content-type')) });
+      const blobUrl = URL.createObjectURL(blob);
+      if (myEpoch !== encEpoch) {
+        revokeUrlSafe(blobUrl);
+        throw new Error('Media session cleared');
+      }
+      return touchBlob(cacheKey, blobUrl);
+    })().finally(() => {
+      if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey);
+    });
+    inFlight.set(cacheKey, task);
+    return task;
+  };
+
+  window.SakuraMedia = {
+    supported: () => !!(window.isSecureContext && window.crypto && window.crypto.subtle && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'),
+    shouldDecrypt: (item) => !!(item && item.mediaEnc === true && window.SakuraMedia.supported()),
+    sanitizeImageMime,
+    decryptBuffer,
+    async resolveUrl(item, width) {
+      const base = window.API.imageUrl(item, width);
+      if (!base) return '';
+      if (!window.SakuraMedia.shouldDecrypt(item)) return base;
+      const cacheKey = `${item.id}:${width || 'full'}:${item.mediaExp || 0}`;
+      return fetchAndDecryptToBlobUrl(base, cacheKey, true);
+    },
+    async resolveRawUrl(rawUrl) {
+      if (!rawUrl || !window.SakuraMedia.supported()) return rawUrl || '';
+      return fetchAndDecryptToBlobUrl(rawUrl, `raw:${rawUrl}`, true);
+    },
+    async download(item) {
+      if (!item) return;
+      const url = await window.SakuraMedia.resolveUrl(item);
+      if (!url) return;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = item.name || item.id || 'image';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    },
+    clear() {
+      encEpoch += 1;
+      encKeyPromise = null;
+      encKeyFetchedAt = 0;
+      inFlight.clear();
+      for (const u of blobCache.values()) revokeUrlSafe(u);
+      blobCache.clear();
+      while (deferredRevokes.length) revokeUrlSafe(deferredRevokes.pop());
+    },
+  };
+
+  if (document && typeof document.addEventListener === 'function') {
+    document.addEventListener('user:changed', (event) => {
+      const d = (event && event.detail) || (window.Auth ? {
+        authenticated: Auth.authenticated,
+        isAdmin: Auth.isAdmin,
+        user: Auth.user,
+        ratingUnlocked: Auth.ratingUnlocked,
+      } : {});
+      const key = `${!!d.authenticated}|${!!d.isAdmin}|${d.user?.id || ''}|${!!d.ratingUnlocked}`;
+      if (lastViewerKey && lastViewerKey !== key) window.SakuraMedia.clear();
+      lastViewerKey = key;
+    });
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', (event) => {
+      if (!event || !event.persisted) window.SakuraMedia.clear();
+    });
+  }
 })();

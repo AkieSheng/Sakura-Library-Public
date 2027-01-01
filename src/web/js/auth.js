@@ -54,7 +54,12 @@
   // ---- 会话 ----
 
   async function refreshSession() {
-    const s = await API.userSession().catch(() => ({ authenticated: false, isAdmin: false }));
+    let s = { authenticated: false, isAdmin: false };
+    try {
+      s = await API.userSession();
+    } catch (err) {
+      toast(err?.message || t('api.requestFailedStatus', { status: err?.status || 0 }), 'err');
+    }
     state.authenticated = !!s.authenticated;
     state.isAdmin = !!s.isAdmin;
     state.user = s.user || null;
@@ -711,7 +716,14 @@
     const paint = () => {
       btn.classList.toggle('is-liked', liked);
       btn.classList.toggle('is-guest', !state.authenticated);
-      btn.innerHTML = `<span data-icon="${liked ? 'heartFilled' : 'heart'}"></span><span class="n">${likes > 0 ? likes : ''}</span>`;
+      const count = Number.isFinite(Number(likes)) && Number(likes) > 0 ? Math.floor(Number(likes)) : 0;
+      btn.textContent = '';
+      const iconEl = document.createElement('span');
+      iconEl.dataset.icon = liked ? 'heartFilled' : 'heart';
+      const numEl = document.createElement('span');
+      numEl.className = 'n';
+      numEl.textContent = count > 0 ? String(count) : '';
+      btn.append(iconEl, numEl);
       if (window.Icons) Icons.inject(btn);
     };
     paint();

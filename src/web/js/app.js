@@ -42,7 +42,7 @@
       const usable = (c) => !!(c && typeof c.id === 'string' && c.id);
       if (!usable(data.hero)) data.hero = null;
       data.strip = (Array.isArray(data.strip) ? data.strip : []).filter(usable);
-      return data.hero || data.strip.length || data.background ? data : null;
+      return data.siteLocked || data.hero || data.strip.length || data.background ? data : null;
     } catch (_) {
       return null;
     }
@@ -125,28 +125,36 @@
 
   function syncSettingsControls() {
     const theme = document.documentElement.dataset.theme || 'light';
-    $('setThemeLight')?.classList.toggle('is-active', theme !== 'dark');
-    $('setThemeDark')?.classList.toggle('is-active', theme === 'dark');
+    const isDark = theme === 'dark';
+    $('setThemeLight')?.classList.toggle('is-active', !isDark);
+    $('setThemeDark')?.classList.toggle('is-active', isDark);
+    $('setThemeLight')?.setAttribute('aria-pressed', String(!isDark));
+    $('setThemeDark')?.setAttribute('aria-pressed', String(isDark));
     const drawerThemeText = $('drawerThemeText');
     if (drawerThemeText) {
-      drawerThemeText.textContent = t(theme === 'dark' ? 'settingsPage.modeLight' : 'settingsPage.modeDark');
+      drawerThemeText.textContent = t(isDark ? 'settingsPage.modeLight' : 'settingsPage.modeDark');
     }
     const drawerThemeIcon = $('drawerThemeBtn')?.querySelector('[data-icon]');
     if (drawerThemeIcon) {
-      drawerThemeIcon.dataset.icon = theme === 'dark' ? 'sun' : 'moon';
+      drawerThemeIcon.dataset.icon = isDark ? 'sun' : 'moon';
       drawerThemeIcon.dataset.iconDone = '0';
       if (window.Icons) Icons.inject($('drawerThemeBtn'));
     }
 
     const locale = (window.I18n && I18n.locale) || 'zh-CN';
-    $('setLangZh')?.classList.toggle('is-active', locale !== 'en-US');
-    $('setLangEn')?.classList.toggle('is-active', locale === 'en-US');
+    const isEn = locale === 'en-US';
+    $('setLangZh')?.classList.toggle('is-active', !isEn);
+    $('setLangEn')?.classList.toggle('is-active', isEn);
+    $('setLangZh')?.setAttribute('aria-pressed', String(!isEn));
+    $('setLangEn')?.setAttribute('aria-pressed', String(isEn));
     const drawerLangText = $('drawerLangText');
-    if (drawerLangText) drawerLangText.textContent = t(locale === 'en-US' ? 'settingsPage.languageZh' : 'settingsPage.languageEn');
+    if (drawerLangText) drawerLangText.textContent = t(isEn ? 'settingsPage.languageZh' : 'settingsPage.languageEn');
 
     const seed = document.documentElement.dataset.seed || 'sakura';
     document.querySelectorAll('#settingsSeeds .settings-seed-btn').forEach((btn) => {
-      btn.classList.toggle('is-active', btn.dataset.seed === seed);
+      const active = btn.dataset.seed === seed;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -209,6 +217,37 @@
     $('setBtnAnnouncement')?.addEventListener('click', () => $('btnAnnouncement')?.click());
     $('setBtnGuide')?.addEventListener('click', () => $('btnUserGuide')?.click());
     $('setBtnContact')?.addEventListener('click', () => $('btnContact')?.click());
+    const incogToggle = $('setIncognitoBrowse');
+    if (incogToggle) {
+      try { incogToggle.checked = localStorage.getItem('sakura_incognito') === '1'; } catch (_) { /* ignore */ }
+      incogToggle.addEventListener('change', () => {
+        try {
+          if (incogToggle.checked) {
+            localStorage.setItem('sakura_incognito', '1');
+            sessionStorage.removeItem('filters');
+          } else {
+            localStorage.removeItem('sakura_incognito');
+          }
+        } catch (_) { /* ignore */ }
+      });
+    }
+    $('btnClearLocalTraces')?.addEventListener('click', () => {
+      try {
+        const drop = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('sakura_history_v1:')) drop.push(k);
+        }
+        drop.forEach((k) => localStorage.removeItem(k));
+        localStorage.removeItem('sakura.admin.recent-tags');
+        sessionStorage.removeItem('filters');
+      } catch (_) { /* ignore */ }
+      if (window.Gallery && Gallery.clearFilters) Gallery.clearFilters();
+      else if ($('searchInput')) $('searchInput').value = '';
+      if (window.UserHub && UserHub.onTracesCleared) UserHub.onTracesCleared();
+      if (window.SakuraMedia && SakuraMedia.clear) SakuraMedia.clear();
+      UI.toast(t('settingsPage.clearLocalTracesDone'), 'ok');
+    });
 
     document.addEventListener('user:changed', syncDrawerAccount);
     window.addEventListener('i18n:changed', () => {
@@ -216,6 +255,11 @@
       syncDrawerAccount();
       renderSiteText();
       syncHeroActionsLabel();
+      if (lockedSiteSettings && $('siteLockTitle')) {
+        $('siteLockTitle').textContent = (window.I18n && I18n.locale === 'en-US' && lockedSiteSettings.siteNameEn)
+          ? lockedSiteSettings.siteNameEn
+          : (lockedSiteSettings.siteName || '桜色図書館');
+      }
       if (app.hero) {
         localizeHeroDownload(app.hero);
         renderHeroTags(app.hero);
@@ -226,6 +270,127 @@
   }
 
   let userNavigated = false;
+  let adminScriptsLoading = null;
+  const ADMIN_SCRIPTS = [
+    '/js/admin.js',
+    '/js/admin-site.js',
+    '/js/admin-review.js',
+    '/js/admin-autotag.js',
+  ];
+
+  let deferredLoginReload = false;
+  let deferredLoggedIn = false;
+  let lockedSiteSettings = null;
+
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      if (document.querySelector(`script[src^="${src}"]`)) { resolve(); return; }
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => resolve();
+      s.onerror = () => {
+        s.remove();
+        reject(new Error(`Failed to load ${src}`));
+      };
+      document.body.appendChild(s);
+    });
+  }
+
+  function ensureAdminLoaded() {
+    if (window.Admin) return Promise.resolve();
+    if (adminScriptsLoading) return adminScriptsLoading;
+    adminScriptsLoading = ADMIN_SCRIPTS.reduce((chain, src) => chain.then(() => loadScriptOnce(src)), Promise.resolve())
+      .then(async () => {
+        if (window.Auth && Auth.refreshSession) await Auth.refreshSession();
+        if (window.Admin && Admin.init) await Admin.init();
+      })
+      .finally(() => { adminScriptsLoading = null; });
+    return adminScriptsLoading;
+  }
+
+  function bindDeferredAdminLogin(onSuccessReload) {
+    if (typeof onSuccessReload === 'boolean') deferredLoginReload = onSuccessReload;
+    const form = $('loginForm');
+    if (!form || form.dataset.deferredBound === '1') return;
+    form.dataset.deferredBound = '1';
+    form.addEventListener('submit', async (event) => {
+      if (window.Admin) return;
+      event.preventDefault();
+      const btn = $('loginBtn');
+      const err = $('loginError');
+      if (err) err.textContent = '';
+      if (btn) btn.disabled = true;
+      try {
+        if (!deferredLoggedIn) {
+          await API.login($('loginUser').value.trim(), $('loginPass').value);
+          deferredLoggedIn = true;
+          $('loginPass').value = '';
+        }
+        if (deferredLoginReload) {
+          location.reload();
+          return;
+        }
+        await ensureAdminLoaded();
+        if (window.Admin && Admin.onShow && !(Admin.state && Admin.state.logged)) await Admin.onShow();
+      } catch (e) {
+        if (err) err.textContent = e?.message || t('admin.loginFailed');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
+  function showSiteLockScreen(settings) {
+    const overlay = $('siteLockOverlay');
+    if (!overlay) return;
+    if (settings) {
+      lockedSiteSettings = settings;
+      if ($('siteLockTitle')) $('siteLockTitle').textContent = (window.I18n && I18n.locale === 'en-US' && settings.siteNameEn) ? settings.siteNameEn : (settings.siteName || '桜色図書館');
+      if ($('siteLockTagline')) $('siteLockTagline').textContent = settings.tagline || '';
+      const hintEl = $('siteLockHint');
+      if (hintEl) {
+        hintEl.textContent = settings.siteAccessHint || '';
+        hintEl.classList.toggle('is-hidden', !settings.siteAccessHint);
+      }
+    }
+    overlay.classList.remove('is-hidden');
+    UI.syncModalScroll();
+    $('siteLockInput')?.focus();
+    const form = $('siteLockForm');
+    if (form && !form.dataset.bound) {
+      form.dataset.bound = '1';
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const err = $('siteLockError');
+        const btn = $('siteLockSubmit');
+        const input = $('siteLockInput');
+        if (err) err.textContent = '';
+        if (btn) btn.disabled = true;
+        try {
+          await API.siteUnlock(input ? input.value : '');
+          location.reload();
+        } catch (e) {
+          if (err) err.textContent = e?.message || t('siteLock.wrongPassword');
+          if (input) {
+            input.value = '';
+            input.focus();
+          }
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+    const adminLink = $('siteLockAdminLink');
+    if (adminLink && !adminLink.dataset.bound) {
+      adminLink.dataset.bound = '1';
+      adminLink.addEventListener('click', () => {
+        overlay.classList.add('is-hidden');
+        UI.syncModalScroll();
+        showView('admin', { fromInit: false });
+        bindDeferredAdminLogin(true);
+      });
+    }
+  }
 
   function showView(name, opts = {}) {
     if (!VIEWS.includes(name)) name = 'hero';
@@ -259,7 +424,10 @@
     document.body.dataset.view = name;
     if (!opts.fromInit) window.scrollTo(0, 0);
 
-    if (name === 'admin' && window.Admin) Admin.onShow();
+    if (name === 'admin') {
+      if (window.Admin) Admin.onShow();
+      else bindDeferredAdminLogin(!!(homeBoot && homeBoot.siteLocked));
+    }
     if (name === 'hero' && window.SiteInfo) SiteInfo.showAnnouncement();
     if (name === 'rank' && window.Rank) Rank.onShow();
     if (name === 'community' && window.Community) Community.onShow();
@@ -320,7 +488,7 @@
    *
    * 改这里时同步根 `README.md` 顶部那一行 —— 那是同一件事面向使用者的表述。
    */
-  const APP_VERSION = 'v1.5';
+  const APP_VERSION = 'v1.6';
 
   function renderVersion() {
     const version = (app.settings && app.settings.version) || APP_VERSION;
@@ -520,6 +688,14 @@
     setOriginalButtonLabel('hero.viewOriginal');
   }
 
+  let heroBlobUrl = '';
+  function revokeHeroBlob() {
+    if (heroBlobUrl) {
+      URL.revokeObjectURL(heroBlobUrl);
+      heroBlobUrl = '';
+    }
+  }
+
   /** 按需加载原图：进度环只在这一次出现（主图默认是缩略图，首屏不再有加载条）。 */
   async function showOriginal() {
     const frame = document.querySelector('#heroFrame');
@@ -528,34 +704,50 @@
     if (!item || !img || app.heroOriginal) return;
     const btn = $('heroOriginal');
     if (btn) { btn.disabled = true; setOriginalButtonLabel('hero.loadingOriginal'); }
-    await loadOriginal(item, img);
-    if (img.getAttribute('src') === API.imageUrl(item.id)) {
+    const loaded = await loadOriginal(item, img);
+    if (loaded) {
       app.heroOriginal = true;
       if (btn) { btn.classList.add('is-done'); setOriginalButtonLabel('hero.alreadyOriginal'); btn.disabled = false; }
     } else if (btn) {
-      // 原图没取到：loadOriginal 已经提示过，按钮回到可再试的状态
       btn.disabled = false;
       setOriginalButtonLabel('hero.viewOriginal');
     }
   }
 
   async function loadOriginal(item, img) {
-    const url = API.imageUrl(item.id);
+    const url = API.imageUrl(item);
     if (heroLoad.ctrl) heroLoad.ctrl.abort();
     const ctrl = new AbortController();
     heroLoad.ctrl = ctrl;
     const seq = ++heroLoad.seq;
     const alive = () => seq === heroLoad.seq && app.hero && app.hero.id === item.id;
 
-    setHeroProgress(0, 0);        // 立刻显示（不确定进度），不设「太快就不显示」的阈值
+    setHeroProgress(0, 0);
 
     try {
-      // 约束：这里刻意不走 API.request()。那个函数会先把响应体读成 JSON 或文本，拿不到读取进度，
-      // 而主图要按真实字节数报进度（见下面的逐块累加）。这是前端「只有一个网络出口」规则里
-      // 唯一登记的例外，不要为了「统一走 API」把它改回去。
-      const res = await fetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      // 约束：刻意不走 API.request() 以获取真实字节进度；读取到的分块直接拼成 Blob URL 渲染，
+      // 避免受限图（no-store）二次请求消耗双倍配额。
+      const wantEnc = !!(window.SakuraMedia && SakuraMedia.shouldDecrypt(item));
+      const res = await fetch(url + (wantEnc ? ((url.indexOf('?') >= 0 ? '&' : '?') + 'enc=1') : ''), {
+        signal: ctrl.signal,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: wantEnc ? { 'X-Sakura-Accept-Enc': '1' } : {},
+      });
+      if (!res.ok) {
+        if (res.status === 429) {
+          const errBody = await res.json().catch(() => null);
+          const retry = res.headers.get('retry-after');
+          const msg = (errBody && errBody.error) || t('api.rateLimited');
+          if (alive()) UI.toast(retry ? `${msg} (${retry}s)` : msg, 'err');
+          hideHeroProgress();
+          return false;
+        }
+        throw new Error('HTTP ' + res.status);
+      }
       const total = Number(res.headers.get('content-length')) || 0;
+      const mime = res.headers.get('content-type') || 'application/octet-stream';
+      const chunks = [];
       let received = 0;
 
       if (res.body && typeof res.body.getReader === 'function') {
@@ -563,29 +755,59 @@
         for (;;) {
           const chunk = await reader.read();
           if (chunk.done) break;
-          received += chunk.value ? chunk.value.byteLength : 0;
-          if (!alive()) { reader.cancel().catch(() => {}); return; }
+          if (chunk.value) {
+            chunks.push(chunk.value);
+            received += chunk.value.byteLength;
+          }
+          if (!alive()) { reader.cancel().catch(() => {}); return false; }
           setHeroProgress(received, total);
         }
+      } else {
+        const buf = await res.arrayBuffer();
+        chunks.push(buf);
+        received = buf.byteLength;
       }
 
-      if (!alive()) return;
+      if (!alive()) return false;
       setHeroProgress(total || received, total || received);
 
-      // 同一个 <img> 先后装过预览图和原图，两者的 load 事件都会走到这里 ——
-      // 必须用 src 认出「这一次是不是原图」，否则慢网下预览图加载完就会把进度提前藏掉。
-      img.onload = () => {
-        if (img.getAttribute('src') !== url) return;   // 预览图的 load，忽略
-        img.classList.remove('is-preview');
-        hideHeroProgress();
-      };
-      img.src = url;
-      img.alt = item.name;
+      const encHdr = res.headers.get('x-sakura-enc');
+      if (wantEnc && encHdr !== 'aes-256-gcm-v1') throw new Error('Expected encrypted media payload');
+      let blob;
+      if (encHdr === 'aes-256-gcm-v1' && window.SakuraMedia) {
+        const rawBuf = await new Blob(chunks).arrayBuffer();
+        blob = await SakuraMedia.decryptBuffer(rawBuf, res.headers.get('x-sakura-mime'));
+      } else {
+        const safeType = (window.SakuraMedia && SakuraMedia.sanitizeImageMime)
+          ? SakuraMedia.sanitizeImageMime(mime)
+          : mime;
+        blob = new Blob(chunks, { type: safeType });
+      }
+      if (!alive()) return false;
+      const nextBlob = URL.createObjectURL(blob);
+      const ok = await new Promise((resolve) => {
+        img.onload = () => {
+          img.classList.remove('is-preview');
+          hideHeroProgress();
+          resolve(true);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(nextBlob);
+          hideHeroProgress();
+          resolve(false);
+        };
+        revokeHeroBlob();
+        heroBlobUrl = nextBlob;
+        img.src = nextBlob;
+        img.alt = item.name;
+      });
+      if (!ok && alive()) UI.toast(t('hero.originalLoadFailed'), 'err');
+      return ok;
     } catch (err) {
       hideHeroProgress();
-      if (err && err.name === 'AbortError') return;   // 换图导致的取消，静默
-      // 原图取不到时保留预览，但要明确告知，避免误以为这就是原图
+      if (err && err.name === 'AbortError') return false;
       if (alive()) UI.toast(t('hero.originalLoadFailed'), 'err');
+      return false;
     }
   }
 
@@ -780,11 +1002,15 @@
     const width = heroSharpWidth();
     if (app.heroWarmed && app.heroWarmed.id === item.id && app.heroWarmed.width === width) return;
     app.heroWarmed = { id: item.id, width };
+    if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+      SakuraMedia.resolveUrl(item, width).catch(() => {});
+      return;
+    }
     const placeholder = new Image();
-    placeholder.src = API.imageUrl(item.id, 160);
+    placeholder.src = API.imageUrl(item, 160);
     const sharp = new Image();
     sharp.fetchPriority = 'low';   // 让位给当前正在显示的那张
-    sharp.src = API.imageUrl(item.id, width);
+    sharp.src = API.imageUrl(item, width);
   }
 
   /**
@@ -873,24 +1099,51 @@
     }
     $('heroPlaceholder').classList.add('is-hidden');
 
+    revokeHeroBlob();
     img.classList.remove('is-cover');
     img.classList.add('is-preview');
     img.decoding = 'async';
     img.loading = 'eager';
     img.fetchPriority = 'high';
-    img.src = API.imageUrl(item.id, 160);
-
     const sharpW = heroSharpWidth();
-    const sharp = new Image();
-    sharp.fetchPriority = 'high';
-    sharp.onload = () => {
-      if (app.hero && app.hero.id === item.id) {
-        img.src = API.imageUrl(item.id, sharpW);
-        img.classList.remove('is-preview');
-        if (app.heroPool.length) warmHeroCandidate(app.heroPool[0]);
-      }
-    };
-    sharp.src = API.imageUrl(item.id, sharpW);
+    if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+      heroLoad.renderSeq = (heroLoad.renderSeq || 0) + 1;
+      const renderSeq = heroLoad.renderSeq;
+      let sharpReady = false;
+      SakuraMedia.resolveUrl(item, 160).then((u) => {
+        if (!sharpReady && heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id && img.isConnected) img.src = u;
+      }).catch(() => {});
+      SakuraMedia.resolveUrl(item, sharpW).then((u) => {
+        if (heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id && img.isConnected) {
+          sharpReady = true;
+          img.src = u;
+          img.classList.remove('is-preview');
+        }
+      }).catch(() => {
+        if (heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id) img.classList.remove('is-preview');
+      });
+    } else {
+      img.src = API.imageUrl(item, 160);
+      const sharp = new Image();
+      sharp.fetchPriority = 'high';
+      sharp.onload = () => {
+        if (app.hero && app.hero.id === item.id) {
+          // 直接替换节点复用已解码响应，避免受限图（no-store）二次请求消耗双倍配额。
+          sharp.alt = img.alt;
+          sharp.decoding = 'async';
+          sharp.loading = 'eager';
+          sharp.style.cursor = 'zoom-in';
+          sharp.dataset.i18nTitle = 'hero.originalHint';
+          sharp.title = t('hero.originalHint');
+          if (img.parentNode) img.replaceWith(sharp);
+          if (app.heroPool.length) warmHeroCandidate(app.heroPool[0]);
+        }
+      };
+      sharp.onerror = () => {
+        if (app.hero && app.hero.id === item.id) img.classList.remove('is-preview');
+      };
+      sharp.src = API.imageUrl(item, sharpW);
+    }
 
     app.heroOriginal = false;
     resetOriginalButton();
@@ -907,8 +1160,14 @@
 
     const dl = $('heroDownload');
     if (dl) {
-      dl.href = API.imageUrl(item.id);
+      dl.href = API.imageUrl(item);
       dl.setAttribute('download', item.name);
+      dl.onclick = (event) => {
+        if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+          event.preventDefault();
+          SakuraMedia.download(item).catch((e) => UI.toast(e?.message || t('hero.originalLoadFailed'), 'err'));
+        }
+      };
       localizeHeroDownload(item);
     }
 
@@ -1116,7 +1375,8 @@
       el.setAttribute('aria-label', item.name);
       // 每日推荐条走单档 240px 高压缩 WebP，一次加载即清晰，点击放大查看原图
       const img = UI.thumbImage(item, {
-        small: API.imageUrl(item.id, 240),
+        small: API.imageUrl(item, 240),
+        width: 240,
         big: null,
         alt: item.name,
       });
@@ -1134,6 +1394,7 @@
   function initHotkeys() {
     document.addEventListener('keydown', (event) => {
       if (window.Lightbox && Lightbox.isOpen) return;
+      if ($('siteLockOverlay') && !$('siteLockOverlay').classList.contains('is-hidden')) return;
       const tag = (event.target.tagName || '').toLowerCase();
       if (['input', 'textarea', 'select'].includes(tag) || event.target.isContentEditable) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -1240,6 +1501,32 @@
       bindHeroControls();
       bindViewTabs();
       bindNavDrawer();
+
+      if (homeBoot && homeBoot.siteLocked) {
+        const s = await API.settings().catch(() => null);
+        if (s && s.siteLocked) {
+          const onAdminHash = () => (location.hash || '').replace('#', '') === 'admin';
+          if (onAdminHash()) {
+            lockedSiteSettings = s;
+            showView('admin', { fromInit: true });
+            bindDeferredAdminLogin(true);
+          } else {
+            showSiteLockScreen(s);
+          }
+          window.addEventListener('hashchange', () => {
+            if (onAdminHash()) {
+              $('siteLockOverlay')?.classList.add('is-hidden');
+              UI.syncModalScroll();
+              showView('admin', { fromHash: true });
+              bindDeferredAdminLogin(true);
+            } else {
+              showSiteLockScreen(s);
+            }
+          });
+          return;
+        }
+      }
+
       if (window.Gallery) Gallery.init();
       if (window.Lightbox) Lightbox.init();
       loadTagVocab();
@@ -1286,6 +1573,18 @@
 
       await loadSettings();
       if (window.Admin) Admin.init().catch(() => {});
+      else bindDeferredAdminLogin(false);
+
+      let lastUnhandledAt = 0;
+      window.addEventListener('unhandledrejection', (event) => {
+        const reason = event?.reason;
+        if (!reason || reason.name === 'AbortError' || reason.status === 401) return;
+        const now = Date.now();
+        if (now - lastUnhandledAt < 3000) return;
+        lastUnhandledAt = now;
+        const msg = reason.message || String(reason);
+        if (msg) toast(msg, 'err');
+      });
 
       if (!userNavigated) {
         const hash = (location.hash || '').replace('#', '');

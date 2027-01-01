@@ -87,7 +87,7 @@
 
       // 排行榜卡片统一走单档紧凑 WebP，点击灯箱加载真实原图清晰度。
       const w = (window.innerWidth || 1280) <= 640 ? 240 : 320;
-      const img = UI.thumbImage(item, { small: API.imageUrl(item.id, w), big: null, priority: idx < 8 ? 'high' : 'low' });
+      const img = UI.thumbImage(item, { small: API.imageUrl(item, w), width: w, big: null, priority: idx < 8 ? 'high' : 'low' });
       fig.appendChild(img);
 
       // 名次徽标（左上角）

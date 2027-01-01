@@ -45,7 +45,13 @@
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = item.blurred ? '' : item.name;
-    img.src = item.previewUrl;
+    if (!item.blurred && item.mediaEnc && window.SakuraMedia && SakuraMedia.supported()) {
+      SakuraMedia.resolveRawUrl(item.previewUrl).then((u) => {
+        if (img.isConnected && u) img.src = u;
+      }).catch(() => {});
+    } else {
+      img.src = item.previewUrl;
+    }
     fig.appendChild(img);
 
     const by = document.createElement('span');

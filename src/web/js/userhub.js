@@ -95,6 +95,7 @@
   }
 
   function readHistory() {
+    if (isIncognito()) return [];
     const key = historyKey();
     if (!key) return [];
     try {
@@ -109,14 +110,18 @@
     }
   }
 
+  function isIncognito() {
+    try { return localStorage.getItem('sakura_incognito') === '1'; } catch (_) { return false; }
+  }
+
   function writeHistory(rows) {
     const key = historyKey();
-    if (!key) return;
+    if (!key || isIncognito()) return;
     try { localStorage.setItem(key, JSON.stringify(rows.slice(0, MAX_HISTORY))); } catch (_) { /* 配额不足不影响主站 */ }
   }
 
   function record(imageId) {
-    if (!userId() || !imageId) return;
+    if (!userId() || !imageId || isIncognito()) return;
     const rows = readHistory().filter((x) => x.id !== imageId);
     rows.unshift({ id: imageId, at: Date.now() });
     writeHistory(rows);
@@ -133,7 +138,11 @@
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = item.name;
-    img.src = API.imageUrl(item.id, 240);
+    if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+      SakuraMedia.resolveUrl(item, 240).then((u) => { if (img.isConnected && u) img.src = u; }).catch(() => {});
+    } else {
+      img.src = API.imageUrl(item, 240);
+    }
     fig.appendChild(img);
 
     const when = document.createElement('span');
@@ -212,7 +221,11 @@
       const img = document.createElement('img');
       img.loading = 'lazy';
       img.alt = item.fileName;
-      img.src = API.imageUrl(item.image.id, 160);
+      if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item.image)) {
+        SakuraMedia.resolveUrl(item.image, 160).then((u) => { if (img.isConnected && u) img.src = u; }).catch(() => {});
+      } else {
+        img.src = API.imageUrl(item.image, 160);
+      }
       img.addEventListener('click', () => window.Lightbox && Lightbox.open(item.image, [item.image], 0));
       thumb.appendChild(img);
     } else if (item.hiddenByRating) {
@@ -864,6 +877,17 @@
     openFavorites: () => window.App?.showView('mine', { subtab: 'favorites' }),
     openHistory: () => window.App?.showView('mine', { subtab: 'history' }),
     openSubmissions: () => window.App?.showView('mine', { subtab: 'submissions' }),
+    onTracesCleared() {
+      for (const id of ['mineHistGrid', 'mineOvHistGrid']) {
+        const el = $(id);
+        if (el) el.textContent = '';
+      }
+      for (const id of ['mineHistEmpty', 'mineOvHistEmpty']) {
+        $(id)?.classList.remove('is-hidden');
+      }
+      if ($('statHistCount')) $('statHistCount').textContent = '0';
+      if ($('mineHistSummary')) $('mineHistSummary').textContent = t('userCenter.historyEmpty');
+    },
     onShowMine, onShowUser, onShowSettings,
   };
 })();

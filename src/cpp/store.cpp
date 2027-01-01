@@ -484,7 +484,7 @@ static const json* jget(const json& obj, const std::string& camel, const std::st
 
 static std::string jstr(const json& obj, const std::string& camel, const std::string& legacy_key, const std::string& def = "") {
     const json* p = jget(obj, camel, legacy_key);
-    if (p) return p->get<std::string>();
+    if (p && p->is_string()) return p->get<std::string>();
     return def;
 }
 
@@ -503,7 +503,7 @@ static int jint(const json& obj, const std::string& camel, const std::string& le
 
 static bool jbool(const json& obj, const std::string& camel, const std::string& legacy_key, bool def = false) {
     const json* p = jget(obj, camel, legacy_key);
-    if (p) return p->get<bool>();
+    if (p && p->is_boolean()) return p->get<bool>();
     return def;
 }
 
@@ -544,7 +544,7 @@ static bool read_json_file(const fs::path& p, json& out, bool allow_array = fals
         }
         return true;
     } catch (const std::exception& ex) {
-        throw std::runtime_error("Could not load " + utf8_path(p) + ": " + ex.what());
+        throw std::runtime_error("Could not load " + utf8_path(p.filename()) + ": " + ex.what());
     }
 }
 
@@ -629,11 +629,20 @@ bool Store::init() {
     fs::create_directories(paths_.review_uploads_dir);
 
     load_all_locked();
+    if (data_key_.empty()) data_key_ = crypto::resolve_or_init_data_key(paths_.data_dir);
 
-    // 若 admin.json 不存在或未初始化密码，自动生成初始口令并落盘
+    // 已初始化站点拒绝空或过短的 sessionKey，防止密钥损坏后静默回退或踢掉会话。
+    if (admin_file_loaded_ && !admin_.password_hash.empty() && admin_.session_key.size() < 32) {
+        throw std::runtime_error(
+            "data/admin.json 中 sessionKey 缺失或长度不足（至少 32 字符），已拒绝启动以防会话伪造；"
+            "请恢复备份或删除 admin.json 重置");
+    }
+
+    // 若 admin.json 不存在或未初始化密码，自动生成初始口令与独立会话密钥并落盘
     if (admin_.password_hash.empty() || admin_.session_key.empty()) {
         const bool generated_password = admin_.password_hash.empty();
         if (admin_.session_key.empty()) admin_.session_key = crypto::random_hex(32);
+        if (generated_password && admin_.user_session_key.empty()) admin_.user_session_key = crypto::random_hex(32);
         if (generated_password) {
             admin_.initial_password = crypto::generate_password(16);
             auto [h, s] = crypto::hash_password(admin_.initial_password);
@@ -644,7 +653,7 @@ bool Store::init() {
         save_admin_locked();
         if (generated_password) {
             std::cerr << "[sakura] Generated initial admin password for '" << admin_.username
-                      << "' in " << utf8_path(paths_.data_dir / "admin.json") << "\n";
+                      << "' in data/admin.json\n";
         }
     }
     return true;
@@ -653,7 +662,9 @@ bool Store::init() {
 void Store::load_all_locked() {
     json j;
     // 1. admin.json
+    admin_file_loaded_ = false;
     if (read_json_file(paths_.data_dir / "admin.json", j)) {
+        admin_file_loaded_ = true;
         admin_.username = jstr(j, "username", "Username", "admin");
         admin_.password_hash = jstr(j, "passwordHash", "PasswordHash");
         admin_.salt = jstr(j, "salt", "Salt");
@@ -661,6 +672,7 @@ void Store::load_all_locked() {
         admin_.password_changed_utc = jstr(j, "passwordChangedUtc", "PasswordChangedUtc");
         admin_.initial_password = jstr(j, "initialPassword", "InitialPassword");
         admin_.session_key = jstr(j, "sessionKey", "SessionKey");
+        admin_.user_session_key = jstr(j, "userSessionKey", "UserSessionKey");
         const json* rt = jget(j, "ratingTags", "RatingTags");
         if (rt && rt->is_array()) {
             admin_.has_rating_tags = true;
@@ -686,6 +698,18 @@ void Store::load_all_locked() {
         settings_.tag_rules = jstr(j, "tagRules", "TagRules");
         settings_.guide = jstr(j, "guide", "Guide");
         settings_.upload_rules = jstr(j, "uploadRules", "UploadRules");
+        const std::string access_mode = jstr(j, "siteAccessMode", "SiteAccessMode", "off");
+        settings_.site_access_mode = access_mode == "password" ? "password" : "off";
+        settings_.site_access_password_hash = jstr(j, "siteAccessPasswordHash", "SiteAccessPasswordHash");
+        settings_.site_access_salt = jstr(j, "siteAccessSalt", "SiteAccessSalt");
+        const int access_iters = jint(j, "siteAccessIterations", "SiteAccessIterations", crypto::kDefaultPbkdf2Iterations);
+        settings_.site_access_iterations = (access_iters >= 10000 && access_iters <= 5000000)
+            ? access_iters : crypto::kDefaultPbkdf2Iterations;
+        settings_.site_access_version = jstr(j, "siteAccessVersion", "SiteAccessVersion");
+        settings_.site_access_hint = jstr(j, "siteAccessHint", "SiteAccessHint");
+        settings_.hide_from_search = jbool(j, "hideFromSearch", "HideFromSearch", true);
+        settings_.encrypt_restricted_media = jbool(j, "encryptRestrictedMedia", "EncryptRestrictedMedia", false);
+        settings_.strip_restricted_metadata = jbool(j, "stripRestrictedMetadata", "StripRestrictedMetadata", true);
     }
 
     // 3. library.json
@@ -731,6 +755,7 @@ void Store::load_all_locked() {
 
     // 4. users.json
     if (read_json_file(paths_.data_dir / "users.json", j)) {
+        if (data_key_.empty()) data_key_ = crypto::resolve_or_init_data_key(paths_.data_dir);
         users_.clear();
         const json* arr = jarray(j, "users", "Users");
         const json* likes = jget(j, "likes", "Likes");
@@ -740,8 +765,8 @@ void Store::load_all_locked() {
             UserAccount ua;
             ua.id = jstr(u, "id", "Id");
             ua.username = jstr(u, "username", "Username");
-            ua.email = jstr(u, "email", "Email");
-            ua.email_normalized = jstr(u, "emailNormalized", "EmailNormalized");
+            ua.email = crypto::decrypt_field_at_rest(data_key_, jstr(u, "email", "Email"));
+            ua.email_normalized = crypto::decrypt_field_at_rest(data_key_, jstr(u, "emailNormalized", "EmailNormalized"));
             ua.email_verified = jbool(u, "emailVerified", "EmailVerified", !ua.email_normalized.empty());
             ua.bio = jstr(u, "bio", "Bio");
             ua.password_hash = jstr(u, "passwordHash", "PasswordHash");
@@ -804,6 +829,7 @@ void Store::load_all_locked() {
 
     // 7. folders.json
     series_folders_.clear();
+    folder_locks_.clear();
     if (read_json_file(paths_.data_dir / "folders.json", j) ||
         read_json_file(paths_.data_dir / "index-options.json", j)) {
         exclude_folders_ = jstrvec(j, "exclude", "Exclude");
@@ -820,6 +846,31 @@ void Store::load_all_locked() {
                 folder = sakura::util::trim(folder);
                 return folder.empty() || !seen.insert(to_lower_ascii(folder)).second;
             });
+        }
+        if (const auto* locks = jarray(j, "folderLocks", "FolderLocks")) {
+            std::unordered_set<std::string> seen_locks;
+            for (const auto& entry : *locks) {
+                if (!entry.is_object()) continue;
+                std::string folder = jstr(entry, "folder", "Folder");
+                std::replace(folder.begin(), folder.end(), '\\', '/');
+                folder = sakura::util::trim(folder);
+                while (!folder.empty() && folder.front() == '/') folder.erase(folder.begin());
+                while (!folder.empty() && folder.back() == '/') folder.pop_back();
+                const std::string key = to_lower_ascii(folder);
+                std::string hash = jstr(entry, "passwordHash", "PasswordHash");
+                std::string salt = jstr(entry, "salt", "Salt");
+                std::string ver = jstr(entry, "version", "Version");
+                if (folder.empty() || hash.empty() || salt.empty() || ver.empty() || !seen_locks.insert(key).second) continue;
+                FolderLock lock;
+                lock.folder = std::move(folder);
+                lock.password_hash = std::move(hash);
+                lock.salt = std::move(salt);
+                const int iters = jint(entry, "iterations", "Iterations", crypto::kDefaultPbkdf2Iterations);
+                lock.iterations = (iters >= 10000 && iters <= 5000000) ? iters : crypto::kDefaultPbkdf2Iterations;
+                lock.version = std::move(ver);
+                lock.hint = jstr(entry, "hint", "Hint");
+                folder_locks_.push_back(std::move(lock));
+            }
         }
     }
 
@@ -1179,11 +1230,25 @@ json Store::settings_json_locked() const {
         {"tagRules", settings_.tag_rules},
         {"guide", settings_.guide},
         {"uploadRules", settings_.upload_rules},
+        {"siteAccessMode", settings_.site_access_mode},
+        {"siteAccessHint", settings_.site_access_hint},
+        {"siteAccessConfigured", !settings_.site_access_password_hash.empty()},
+        {"hideFromSearch", settings_.hide_from_search},
+        {"encryptRestrictedMedia", settings_.encrypt_restricted_media},
+        {"stripRestrictedMetadata", settings_.strip_restricted_metadata},
     };
 }
 
 void Store::save_settings_locked() {
-    write_json_atomic(paths_.data_dir / "settings.json", settings_json_locked());
+    json j = settings_json_locked();
+    j.erase("siteAccessConfigured");
+    if (!settings_.site_access_password_hash.empty()) {
+        j["siteAccessPasswordHash"] = settings_.site_access_password_hash;
+        j["siteAccessSalt"] = settings_.site_access_salt;
+        j["siteAccessIterations"] = settings_.site_access_iterations;
+        j["siteAccessVersion"] = settings_.site_access_version;
+    }
+    write_json_atomic(paths_.data_dir / "settings.json", j);
 }
 
 void Store::save_admin_locked() {
@@ -1195,20 +1260,24 @@ void Store::save_admin_locked() {
         {"passwordChangedUtc", nullable_string(admin_.password_changed_utc)},
         {"initialPassword", nullable_string(admin_.initial_password)},
         {"sessionKey", admin_.session_key},
+        {"userSessionKey", nullable_string(admin_.user_session_key)},
         {"ratingTags", admin_.has_rating_tags ? json(admin_.rating_tags) : json(nullptr)},
     };
-    write_json_atomic(paths_.data_dir / "admin.json", j);
+    write_file_atomic(paths_.data_dir / "admin.json", j.dump(2), true);
 }
 
 void Store::save_users_locked(bool rebuild_likes) {
+    if (data_key_.empty()) data_key_ = crypto::resolve_or_init_data_key(paths_.data_dir);
     json arr = json::array();
     json likes = json::object();
     for (const auto& u : users_) {
+        const std::string enc_email = crypto::encrypt_field_at_rest(data_key_, u.email);
+        const std::string enc_email_norm = crypto::encrypt_field_at_rest(data_key_, u.email_normalized);
         arr.push_back({
             {"id", u.id},
             {"username", u.username},
-            {"email", nullable_string(u.email)},
-            {"emailNormalized", nullable_string(u.email_normalized)},
+            {"email", nullable_string(enc_email)},
+            {"emailNormalized", nullable_string(enc_email_norm)},
             {"emailVerified", u.email_verified},
             {"bio", u.bio},
             {"passwordHash", u.password_hash},
@@ -1288,9 +1357,25 @@ void Store::save_backgrounds_locked() {
 }
 
 void Store::save_index_options_locked() {
-    write_json_atomic(paths_.data_dir / "folders.json",
-                      json{{"exclude", exclude_folders_}, {"maxDepth", max_depth_},
-                           {"noTagFolders", no_tag_folders_}, {"seriesFolders", series_folders_}});
+    json locks = json::array();
+    for (const auto& lock : folder_locks_) {
+        locks.push_back({
+            {"folder", lock.folder},
+            {"passwordHash", lock.password_hash},
+            {"salt", lock.salt},
+            {"iterations", lock.iterations},
+            {"version", lock.version},
+            {"hint", lock.hint},
+        });
+    }
+    json doc = {
+        {"exclude", exclude_folders_},
+        {"maxDepth", max_depth_},
+        {"noTagFolders", no_tag_folders_},
+        {"seriesFolders", series_folders_},
+    };
+    if (!locks.empty()) doc["folderLocks"] = std::move(locks);
+    write_json_atomic(paths_.data_dir / "folders.json", doc);
 }
 
 void Store::append_move_log_locked(const json& entry) {
@@ -1625,6 +1710,17 @@ void Store::prune_phash_groups_locked(const std::unordered_set<std::string>& rem
     phash_groups_ = std::move(next);
 }
 
+size_t Store::prune_orphan_likes_locked() {
+    size_t removed = 0;
+    for (auto& u : users_) {
+        removed += std::erase_if(u.liked_ids, [&](const std::string& iid) {
+            return !id_to_idx_.contains(iid);
+        });
+    }
+    if (removed > 0) save_users_locked(true);
+    return removed;
+}
+
 ScanResult Store::reindex_body(bool force_full, const std::string& norm_filter) {
     const struct ResetScan {
         std::atomic<bool>& running;
@@ -1866,6 +1962,7 @@ ScanResult Store::reindex_body(bool force_full, const std::string& norm_filter) 
         apply_image_aliases_locked();
         rebuild_like_index_locked();
     }
+    if (res.removed > 0) prune_orphan_likes_locked();
     extra_tags_ = std::move(extra_tags);
     ++revision_;
     last_index_utc_ = res.finished_utc;
@@ -1882,13 +1979,18 @@ static bool has_file_bytes(const fs::path& path) {
     return !ec && size > 0;
 }
 
-std::string Store::render_thumbnail(const fs::path& source, const fs::path& target, int width, bool blur, bool webp) {
+std::string Store::render_thumbnail(const fs::path& source, const fs::path& target, int width, bool blur, bool webp, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     // 热命中直接返回，不进生成闸门（亚毫秒级）
     if (has_file_bytes(target)) return utf8_path(target);
     {
-        // 限制同时冷解码/编码张数（最多 2 张并发），防止 1 核小内存机器 45 图并发冷解码互相抢占 CPU 与内存
+        // 限制同时冷解码/编码张数（最多 2 张并发），并限制排队等待 5s 避免拖垮 HTTP 工作线程池
         std::unique_lock lk(thumb_mtx_);
-        thumb_done_.wait(lk, [&] { return !thumb_running_.contains(target) && thumb_gen_active_ < 2; });
+        if (!thumb_done_.wait_for(lk, std::chrono::seconds(5),
+                                  [&] { return !thumb_running_.contains(target) && thumb_gen_active_ < 2; })) {
+            if (timed_out) *timed_out = true;
+            return "";
+        }
         if (has_file_bytes(target)) return utf8_path(target);
         if (!has_file_bytes(source)) return "";
         thumb_running_.insert(target);
@@ -1916,7 +2018,8 @@ std::string Store::render_thumbnail(const fs::path& source, const fs::path& targ
     return blur ? "" : utf8_path(source);
 }
 
-std::string Store::ensure_thumbnail(const std::string& id, int width, bool blur, bool webp) {
+std::string Store::ensure_thumbnail(const std::string& id, int width, bool blur, bool webp, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     static const int kAllowed[] = {160, 240, 320, 480, 960, 1600};
     int w = 480;
     for (int aw : kAllowed) {
@@ -1937,10 +2040,11 @@ std::string Store::ensure_thumbnail(const std::string& id, int width, bool blur,
         if (has_file_bytes(legacy)) return utf8_path(legacy);
     }
     const auto dst = paths_.thumbs_dir / id / filename;
-    return render_thumbnail(paths_.source_root / path_from_utf8(rel), dst, w, blur, webp);
+    return render_thumbnail(paths_.source_root / path_from_utf8(rel), dst, w, blur, webp, timed_out);
 }
 
-std::string Store::ensure_background(const std::string& bg_id, int width, bool webp) {
+std::string Store::ensure_background(const std::string& bg_id, int width, bool webp, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     if (bg_id.empty() ||
         bg_id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-") != std::string::npos) {
         return "";
@@ -1969,7 +2073,7 @@ std::string Store::ensure_background(const std::string& bg_id, int width, bool w
     if (src.empty()) return "";
     const std::string ext = webp ? ".webp" : ".jpg";
     const auto dst = paths_.thumbs_dir / "_bg" / (bg_id + "_" + std::to_string(w) + ext);
-    return render_thumbnail(src, dst, w, false, webp);
+    return render_thumbnail(src, dst, w, false, webp, timed_out);
 }
 
 fs::path Store::pending_upload_path(const std::string& name) const {
@@ -2030,7 +2134,9 @@ bool Store::user_liked_locked(const UserAccount* user, const std::string& image_
     return false;
 }
 
-json Store::image_to_card_locked(const ImageItem& it, const UserAccount* user) const {
+json Store::image_to_card_locked(const ImageItem& it, const UserAccount* user,
+                                  bool bypass_locks,
+                                  const std::unordered_set<std::string>& unlocked_folders) const {
     json card = {
         {"id", it.id},
         {"name", it.file_name()},
@@ -2049,7 +2155,19 @@ json Store::image_to_card_locked(const ImageItem& it, const UserAccount* user) c
         {"likes", image_likes_locked(it.id)},
         {"liked", user_liked_locked(user, it.id)},
     };
-    if (!it.extra_folders.empty()) card["extraFolders"] = it.extra_folders;
+    if (!it.extra_folders.empty()) {
+        if (bypass_locks || folder_locks_.empty()) {
+            card["extraFolders"] = it.extra_folders;
+        } else {
+            json visible_extras = json::array();
+            for (const auto& ef : it.extra_folders) {
+                if (is_folder_allowed_for_viewer_locked(ef, false, unlocked_folders)) {
+                    visible_extras.push_back(ef);
+                }
+            }
+            if (!visible_extras.empty()) card["extraFolders"] = std::move(visible_extras);
+        }
+    }
     if (!it.autotag_checked_utc.empty()) card["autotagCheckedUtc"] = it.autotag_checked_utc;
     add_image_source_fields(card, it);
     return card;
@@ -2207,8 +2325,22 @@ std::vector<const ImageItem*> Store::matching_images_locked(const QueryParams& q
     for (const auto& im : images_) {
         if (qp.liked_only && !liked_ids.contains(im.id)) continue;
         if (qp.exclude_series && is_series_folder_locked(im.folder)) continue;
+        if (qp.exclude_locked_folders && is_folder_locked_locked(im.folder)) continue;
+        if (!image_allowed_by_folder_locks_locked(im, qp.bypass_folder_locks, qp.unlocked_folders)) continue;
         if (!image_allowed_by_rating(im, qp.unrestricted_rating, qp.allowed_ratings)) continue;
         if (!matches_query_with_vocab(im, qp, vocab)) continue;
+        if (!qp.folder.empty() && !qp.bypass_folder_locks && !folder_locks_.empty()) {
+            const auto matches_path = [&](const std::string& folder) {
+                return folder == qp.folder ||
+                       (folder.size() > qp.folder.size() && folder.starts_with(qp.folder) &&
+                        folder[qp.folder.size()] == '/');
+            };
+            const bool primary_hit = matches_path(im.folder);
+            const bool visible_extra_hit = std::any_of(im.extra_folders.begin(), im.extra_folders.end(), [&](const auto& ef) {
+                return matches_path(ef) && is_folder_allowed_for_viewer_locked(ef, false, qp.unlocked_folders);
+            });
+            if (!primary_hit && !visible_extra_hit) continue;
+        }
         matched.push_back(&im);
     }
     return matched;
@@ -2313,7 +2445,7 @@ json Store::query_images(const QueryParams& qp, const std::string& user_id) {
     json items = json::array();
     for (size_t i = start; i < end; ++i) {
         const auto& im = *matched[i];
-        auto card = image_to_card_locked(im, user);
+        auto card = image_to_card_locked(im, user, qp.bypass_folder_locks, qp.unlocked_folders);
         if (const auto group = series.find(im.folder); group != series.end()) {
             card["seriesFolder"] = im.folder;
             card["seriesCount"] = group->second.count;
@@ -2336,9 +2468,10 @@ json Store::query_images(const QueryParams& qp, const std::string& user_id) {
 
 json Store::list_tags(bool include_hidden, bool unrestricted,
                       const std::unordered_set<std::string>& allowed,
-                      const std::string& q_filter, bool include_extra, size_t max_items) {
+                      const std::string& q_filter, bool include_extra, size_t max_items,
+                      bool bypass_locks, const std::unordered_set<std::string>& unlocked_folders) {
     std::shared_lock lk(mtx_);
-    return list_tags_locked(include_hidden, unrestricted, allowed, q_filter, include_extra, max_items);
+    return list_tags_locked(include_hidden, unrestricted, allowed, q_filter, include_extra, max_items, bypass_locks, unlocked_folders);
 }
 
 json Store::tag_vocab_locked(bool admin) const {
@@ -2402,12 +2535,73 @@ static json serialize_tag_counts(const TagCounts& counts, const std::vector<TagV
     return out;
 }
 
+bool Store::is_site_locked_locked() const {
+    return settings_.site_access_mode == "password" &&
+           !settings_.site_access_password_hash.empty() &&
+           !settings_.site_access_salt.empty() &&
+           !settings_.site_access_version.empty();
+}
+
+bool Store::is_site_locked() const {
+    std::shared_lock lk(mtx_);
+    return is_site_locked_locked();
+}
+
+const FolderLock* Store::find_folder_lock_locked(std::string_view folder) const {
+    const auto key = to_lower_ascii(std::string(folder));
+    for (const auto& lock : folder_locks_) {
+        if (to_lower_ascii(lock.folder) == key) return &lock;
+    }
+    return nullptr;
+}
+
+FolderLock* Store::find_folder_lock_locked(std::string_view folder) {
+    return const_cast<FolderLock*>(static_cast<const Store*>(this)->find_folder_lock_locked(folder));
+}
+
+const FolderLock* Store::matching_folder_lock_locked(std::string_view folder) const {
+    if (folder.empty() || folder_locks_.empty()) return nullptr;
+    const auto key = to_lower_ascii(std::string(folder));
+    const FolderLock* best = nullptr;
+    for (const auto& lock : folder_locks_) {
+        const auto lkey = to_lower_ascii(lock.folder);
+        if (key == lkey || (key.size() > lkey.size() && key.starts_with(lkey) && key[lkey.size()] == '/')) {
+            if (!best || lkey.size() > to_lower_ascii(best->folder).size()) best = &lock;
+        }
+    }
+    return best;
+}
+
+bool Store::is_folder_locked_locked(std::string_view folder) const {
+    return matching_folder_lock_locked(folder) != nullptr;
+}
+
+bool Store::is_folder_allowed_for_viewer_locked(
+    std::string_view folder, bool bypass, const std::unordered_set<std::string>& unlocked_folders) const {
+    if (bypass || folder_locks_.empty()) return true;
+    const auto key = to_lower_ascii(std::string(folder));
+    for (const auto& lock : folder_locks_) {
+        const auto lkey = to_lower_ascii(lock.folder);
+        if (key == lkey || (key.size() > lkey.size() && key.starts_with(lkey) && key[lkey.size()] == '/')) {
+            if (!unlocked_folders.contains(lkey)) return false;
+        }
+    }
+    return true;
+}
+
+bool Store::image_allowed_by_folder_locks_locked(
+    const ImageItem& im, bool bypass, const std::unordered_set<std::string>& unlocked_folders) const {
+    return is_folder_allowed_for_viewer_locked(im.folder, bypass, unlocked_folders);
+}
+
 json Store::list_tags_locked(bool include_hidden, bool unrestricted,
                              const std::unordered_set<std::string>& allowed,
-                             const std::string& q_filter, bool include_extra, size_t max_items) const {
+                             const std::string& q_filter, bool include_extra, size_t max_items,
+                             bool bypass_locks, const std::unordered_set<std::string>& unlocked_folders) const {
     TagCounts counts;
     for (const auto& im : images_) {
         if (!include_hidden && !im.visible) continue;
+        if (!image_allowed_by_folder_locks_locked(im, bypass_locks, unlocked_folders)) continue;
         if (!image_allowed_by_rating(im, unrestricted, allowed)) continue;
         for (const auto& tag : im.tags) {
             ++counts.try_emplace(to_lower_ascii(tag), tag, 0).first->second.second;
@@ -2432,11 +2626,13 @@ json Store::list_tags_for_query(const QueryParams& qp, const std::string& user_i
 }
 
 json Store::list_folders(bool include_hidden, bool unrestricted,
-                         const std::unordered_set<std::string>& allowed) {
+                         const std::unordered_set<std::string>& allowed,
+                         bool bypass_locks, const std::unordered_set<std::string>& unlocked_folders) {
     std::shared_lock lk(mtx_);
     std::unordered_map<std::string, int> counts;
     for (const auto& im : images_) {
         if (!include_hidden && !im.visible) continue;
+        if (!image_allowed_by_folder_locks_locked(im, bypass_locks, unlocked_folders)) continue;
         if (!image_allowed_by_rating(im, unrestricted, allowed)) continue;
         std::unordered_set<std::string> folders;
         const auto collect = [&](const std::string& folder) {
@@ -2447,8 +2643,32 @@ json Store::list_folders(bool include_hidden, bool unrestricted,
             }
         };
         collect(im.folder);
-        for (const auto& folder : im.extra_folders) collect(folder);
+        for (const auto& folder : im.extra_folders) {
+            if (is_folder_allowed_for_viewer_locked(folder, bypass_locks, unlocked_folders)) {
+                collect(folder);
+            }
+        }
         for (const auto& folder : folders) ++counts[folder];
+    }
+    std::unordered_map<std::string, const FolderLock*> lock_map;
+    for (const auto& lock : folder_locks_) {
+        const auto lkey = to_lower_ascii(lock.folder);
+        lock_map[lkey] = &lock;
+        // 如果某个更浅层的祖先目录锁尚未解锁，隐藏子目录锁名避免泄露目录层级结构。
+        bool ancestor_locked = false;
+        if (!bypass_locks) {
+            for (const auto& other : folder_locks_) {
+                const auto okey = to_lower_ascii(other.folder);
+                if (lkey.size() > okey.size() && lkey.starts_with(okey) && lkey[okey.size()] == '/' &&
+                    !unlocked_folders.contains(okey)) {
+                    ancestor_locked = true;
+                    break;
+                }
+            }
+        }
+        if (ancestor_locked) continue;
+        const bool is_unlocked = bypass_locks || unlocked_folders.contains(lkey);
+        if (!is_unlocked) counts.try_emplace(lock.folder, 0);
     }
     std::vector<std::pair<std::string, int>> vec(counts.begin(), counts.end());
     std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
@@ -2456,8 +2676,17 @@ json Store::list_folders(bool include_hidden, bool unrestricted,
     });
     json out = json::array();
     for (const auto& [name, count] : vec) {
-        json entry = {{"name", name}, {"count", count}};
+        const auto lkey = to_lower_ascii(name);
+        auto lit = lock_map.find(lkey);
+        const bool locked = lit != lock_map.end();
+        const bool unlocked = locked && (bypass_locks || unlocked_folders.contains(lkey));
+        json entry = {{"name", name}, {"count", (locked && !unlocked) ? 0 : count}};
         if (is_series_folder_locked(name)) entry["isSeries"] = true;
+        if (locked) {
+            entry["locked"] = true;
+            entry["unlocked"] = unlocked;
+            if (!lit->second->hint.empty()) entry["hint"] = lit->second->hint;
+        }
         out.push_back(std::move(entry));
     }
     return out;

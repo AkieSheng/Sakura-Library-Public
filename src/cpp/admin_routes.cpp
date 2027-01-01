@@ -438,6 +438,7 @@ std::vector<TrashBatchItemResult> trash_images_batch_locked(
         std::erase_if(store.images_, [&](const auto& item) { return removed_paths.contains(item.path); });
         store.prune_phash_groups_locked(removed_ids);
         library_changed(store);
+        store.prune_orphan_likes_locked();
     }
     if (prune_reviews && !removed_ids.empty()) {
         auto stale = [&](const auto& entry) { return removed_ids.contains(entry.image_id); };
@@ -606,6 +607,49 @@ bool mark_series_folder(Store& store, Response& resp, const json& body) {
     store.save_index_options_locked();
     return reply_json(resp, {{"ok", true}, {"folder", *folder}, {"enabled", enabled},
                         {"seriesFolders", store.series_folders_}});
+}
+
+bool set_folder_lock(Store& store, Response& resp, const json& body,
+                     const std::string& pre_hash, const std::string& pre_salt) {
+    const auto folder = normalize_target_folder(string_field(body, "folder"));
+    if (!folder || folder->empty()) return fail(resp, 400, "文件夹名不合法");
+    const auto enabled_field = body.find("enabled");
+    if (enabled_field == body.end() || !enabled_field->is_boolean())
+        return fail(resp, 400, "enabled 必须为布尔值");
+    const bool enabled = enabled_field->get<bool>();
+    auto hint = sakura::util::trim(string_field(body, "hint"));
+    if (sakura::util::utf8_codepoints(hint) > 120) return fail(resp, 400, "口令提示最多 120 个字");
+
+    auto* existing = store.find_folder_lock_locked(*folder);
+    if (!enabled) {
+        const auto key = core::to_lower_ascii(*folder);
+        std::erase_if(store.folder_locks_, [&](const auto& lock) { return core::to_lower_ascii(lock.folder) == key; });
+        store.save_index_options_locked();
+        return reply_json(resp, {{"ok", true}, {"folder", *folder}, {"locked", false}});
+    }
+    if (!existing && pre_hash.empty()) {
+        return fail(resp, 400, "首次为目录加密时请设置至少 4 位密码");
+    }
+    if (existing) {
+        if (!pre_hash.empty()) {
+            existing->password_hash = pre_hash;
+            existing->salt = pre_salt;
+            existing->iterations = crypto::kDefaultPbkdf2Iterations;
+            existing->version = crypto::random_hex(8);
+        }
+        if (body.contains("hint") && body["hint"].is_string()) existing->hint = std::move(hint);
+    } else {
+        core::FolderLock lock;
+        lock.folder = *folder;
+        lock.password_hash = pre_hash;
+        lock.salt = pre_salt;
+        lock.iterations = crypto::kDefaultPbkdf2Iterations;
+        lock.version = crypto::random_hex(8);
+        lock.hint = std::move(hint);
+        store.folder_locks_.push_back(std::move(lock));
+    }
+    store.save_index_options_locked();
+    return reply_json(resp, {{"ok", true}, {"folder", *folder}, {"locked", true}});
 }
 
 bool normalize_folder_names(Store& store, Response& resp, const json& body) {
@@ -788,6 +832,40 @@ bool rename_merge_folders(Store& store, Response& resp, const json& body) {
         if (fs::is_directory(fs::symlink_status(path, ignored))) fs::remove(path, ignored);
     }
     if (moved > 0 || extras_changed) library_changed(store);
+    // 目录重命名/合并时迁移已有加密锁路径（ASCII 忽略大小写），合并冲突时优先保留目标目录原有密码。
+    bool locks_changed = false;
+    const auto from_l = core::to_lower_ascii(*from);
+    const auto from_prefix_l = from_l + "/";
+    const auto matches_lock = [&](const std::string& folder) {
+        const auto fl = core::to_lower_ascii(folder);
+        return fl == from_l || fl.starts_with(from_prefix_l);
+    };
+    std::vector<core::FolderLock> next_locks;
+    std::vector<core::FolderLock> migrated_locks;
+    std::unordered_set<std::string> seen_lock_keys;
+    for (auto& lock : store.folder_locks_) {
+        if (matches_lock(lock.folder)) {
+            const auto fl = core::to_lower_ascii(lock.folder);
+            lock.folder = (fl == from_l)
+                ? *to
+                : normalize_target_folder(*to + "/" + lock.folder.substr(from_prefix_l.size())).value_or(*to);
+            migrated_locks.push_back(std::move(lock));
+            locks_changed = true;
+        } else if (seen_lock_keys.insert(core::to_lower_ascii(lock.folder)).second) {
+            next_locks.push_back(std::move(lock));
+        } else {
+            locks_changed = true;
+        }
+    }
+    for (auto& lock : migrated_locks) {
+        if (seen_lock_keys.insert(core::to_lower_ascii(lock.folder)).second) {
+            next_locks.push_back(std::move(lock));
+        }
+    }
+    if (locks_changed) {
+        store.folder_locks_ = std::move(next_locks);
+        store.save_index_options_locked();
+    }
     if (!logs.empty()) store.append_move_logs_locked(logs);
     return reply_json(resp, {{"ok", failed == 0}, {"dryRun", false}, {"from", *from}, {"to", *to},
                         {"moved", moved}, {"failed", failed}});
@@ -1604,6 +1682,21 @@ bool admin_routes(Store& store, const Request& req, Response& resp) {
             return backgrounds(store, req, resp);
         }
         if (post && route == "images/upload") return upload_images(store, req, resp);
+        if (post && route == "folders/lock") {
+            std::string pre_hash, pre_salt;
+            const bool enabling = body.contains("enabled") && body["enabled"].is_boolean() ? body["enabled"].get<bool>() : true;
+            const auto password = string_field(body, "password");
+            if (enabling && !password.empty()) {
+                if (sakura::util::utf8_codepoints(password) < 4 || password.size() > 128)
+                    return fail(resp, 400, "目录密码长度需在 4 到 128 个字符之间");
+                auto [h, s] = crypto::hash_password(password);
+                pre_hash = std::move(h);
+                pre_salt = std::move(s);
+            }
+            std::unique_lock lock(store.mutex());
+            if (store.scan_running_) return fail(resp, 409, "图库正在重新索引，请稍后重试");
+            return set_folder_lock(store, resp, body, pre_hash, pre_salt);
+        }
         if (!post || (route != "images/delete" && route != "images/move" &&
             route != "trash/restore" && route != "trash/empty" && route != "folders/clean-empty" &&
             route != "folders/rename-merge" && route != "folders/organize-by-work" && route != "folders/series" &&

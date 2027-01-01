@@ -672,6 +672,8 @@ bool Server::handle_one_request(ConnState& conn) {
 
     int header_count = 0;
     bool seen_content_length = false;
+    bool seen_host = false;
+    bool seen_origin = false;
     for (size_t i = 1; i < head_lines.size(); ++i) {
         const std::string_view header = head_lines[i];
         if (header.size() > 8192 || ++header_count > 100) {
@@ -700,6 +702,25 @@ bool Server::handle_one_request(ConnState& conn) {
                 return false;
             }
             seen_content_length = true;
+        } else if (hkey == "host") {
+            if (seen_host) {
+                send_bad_request();
+                return false;
+            }
+            seen_host = true;
+        } else if (hkey == "origin") {
+            if (seen_origin) {
+                send_bad_request();
+                return false;
+            }
+            seen_origin = true;
+        }
+        if (hkey == "cookie") {
+            auto existing = req.headers.find("cookie");
+            if (existing != req.headers.end() && !existing->second.empty()) {
+                if (!hval.empty()) existing->second += "; " + hval;
+                continue;
+            }
         }
         req.headers[std::move(hkey)] = std::move(hval);
     }
@@ -761,7 +782,16 @@ bool Server::handle_one_request(ConnState& conn) {
     const bool is_mail_webhook = req.method == "POST" && req.path == "/api/internal/email-verify-webhook";
     const char* blocked_region = (geo_block_ && !is_mail_webhook) ? blocked_country_label(req.header("cf-ipcountry")) : nullptr;
     if (blocked_region) {
-        resp.text(451, build_geo_blocked_html(blocked_region), "text/html; charset=utf-8");
+        if (req.path.rfind("/api/", 0) == 0) {
+            const nlohmann::json body = {
+                {"error", std::string("当前所在地区（") + blocked_region + "）不受支持，无法访问本站点"},
+                {"geoBlocked", true},
+                {"region", blocked_region},
+            };
+            resp.json(451, body.dump());
+        } else {
+            resp.text(451, build_geo_blocked_html(blocked_region), "text/html; charset=utf-8");
+        }
         resp.set_header("Cache-Control", "no-store, no-cache, must-revalidate");
         resp.set_header("CDN-Cache-Control", "no-store");
         resp.set_header("Cloudflare-CDN-Cache-Control", "no-store");
@@ -923,7 +953,10 @@ bool Server::handle_one_request(ConnState& conn) {
     }
 
     std::string message;
-    append_headers(message, resp.body.size());
+    const size_t body_len = (is_head && resp.head_content_length >= 0)
+        ? static_cast<size_t>(resp.head_content_length)
+        : resp.body.size();
+    append_headers(message, body_len);
     if (!is_head) message.append(resp.body);
     if (!send_all(fd, message.data(), message.size())) return false;
     return keep_alive;

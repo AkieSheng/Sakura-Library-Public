@@ -255,11 +255,25 @@ bool handle_autotag_config_and_vocab(core::Store& store, const http::Request& re
             return fail_json(resp, 500, "无法读取自动标签配置");
         }
         for (const auto* field : {"SAUCENAO_API_KEY", "saucenaoApiKey", "sauceNaoApiKey",
-                                  "PIXIV_COOKIE", "pixivCookie", "wd14Url"}) {
+                                  "PIXIV_COOKIE", "pixivCookie", "wd14Url", "hfToken"}) {
             if (config.contains(field) && !config[field].is_string()) return fail_json(resp, 500, "自动标签配置格式错误");
         }
-        auto key = config.value("SAUCENAO_API_KEY", config.value("saucenaoApiKey", config.value("sauceNaoApiKey", "")));
-        auto cookie = config.value("PIXIV_COOKIE", config.value("pixivCookie", ""));
+        std::vector<uint8_t> data_key;
+        std::string key = config.value("SAUCENAO_API_KEY", config.value("saucenaoApiKey", config.value("sauceNaoApiKey", "")));
+        std::string cookie = config.value("PIXIV_COOKIE", config.value("pixivCookie", ""));
+        std::string hf_tok = config.value("hfToken", "");
+        try {
+            {
+                std::shared_lock lk(store.mutex());
+                data_key = store.data_key();
+            }
+            if (data_key.empty()) data_key = crypto::resolve_or_init_data_key(store.paths().data_dir);
+            key = crypto::decrypt_field_at_rest(data_key, key);
+            cookie = crypto::decrypt_field_at_rest(data_key, cookie);
+            hf_tok = crypto::decrypt_field_at_rest(data_key, hf_tok);
+        } catch (const std::exception&) {
+            return fail_json(resp, 500, "无法解密自动标签凭据");
+        }
         auto url = config.value("wd14Url", "");
         auto auto_apply = autotag_auto_apply_enabled(config);
         if (req.method == "POST") {
@@ -278,8 +292,14 @@ bool handle_autotag_config_and_vocab(core::Store& store, const http::Request& re
             url = body.value("wd14Url", url);
             if (!url.empty() && !is_http_url(url))
                 return fail_json(resp, 400, "wd14Url 必须以 http:// 或 https:// 开头");
-            const auto payload = json{{"saucenaoApiKey", key}, {"pixivCookie", cookie}, {"wd14Url", url},
-                                      {"autoApplyHighConf", auto_apply}}.dump();
+            json saved = {
+                {"saucenaoApiKey", crypto::encrypt_field_at_rest(data_key, key)},
+                {"pixivCookie", crypto::encrypt_field_at_rest(data_key, cookie)},
+                {"wd14Url", url},
+                {"autoApplyHighConf", auto_apply},
+            };
+            if (!hf_tok.empty()) saved["hfToken"] = crypto::encrypt_field_at_rest(data_key, hf_tok);
+            const auto payload = saved.dump();
             try {
                 core::write_file_atomic(path, payload, true);
             } catch (const std::exception&) {

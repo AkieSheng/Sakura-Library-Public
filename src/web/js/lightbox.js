@@ -111,52 +111,87 @@
     const ambient = $('lbAmbient');
     const token = ++renderToken;
 
-    // 背景氛围模糊色：复用极小 160px 缩略图，零额外带宽即可匹配当前图片主色调。
-    if (ambient) {
-      ambient.style.backgroundImage = `url("${API.imageUrl(item.id, 160)}")`;
-    }
-
-    // 先以本地已缓存缩略图瞬时上屏，再无缝自动载入完整原图，确保即开即看且自动达到原图清晰度。
     const cachedW = (window.innerWidth || 1280) <= 640 ? 240 : 320;
-    const previewUrl = API.imageUrl(item.id, cachedW);
-    const fullUrl = API.imageUrl(item.id);
+    const previewUrl = API.imageUrl(item, cachedW);
+    const fullUrl = API.imageUrl(item);
     let fullReady = false;
 
-    img.classList.add('is-preview');
-    img.src = previewUrl;
-    img.alt = item.name || '';
+    const swapImageEl = (nextEl) => {
+      const cur = $('lbImage');
+      if (!cur || !cur.parentNode) return;
+      nextEl.id = cur.id;
+      nextEl.className = cur.className;
+      nextEl.classList.remove('is-preview');
+      nextEl.alt = item.name || '';
+      cur.replaceWith(nextEl);
+    };
 
-    if (!item.size || item.size > 600 * 1024) {
-      const sharpW = lightboxSharpWidth(item);
-      const sharp = new Image();
-      sharp.onload = async () => {
-        if (token !== renderToken || fullReady) return;
-        await sharp.decode().catch(() => {});
-        requestAnimationFrame(() => {
+    if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+      img.classList.add('is-preview');
+      img.alt = item.name || '';
+      SakuraMedia.resolveUrl(item, cachedW).then((u) => {
+        if (token !== renderToken) return;
+        if (ambient) ambient.style.backgroundImage = `url("${u}")`;
+        const el = $('lbImage');
+        if (el && !fullReady) el.src = u;
+      }).catch(() => {});
+      SakuraMedia.resolveUrl(item).then((u) => {
+        if (token !== renderToken) return;
+        fullReady = true;
+        const el = $('lbImage');
+        if (el) {
+          el.src = u;
+          el.classList.remove('is-preview');
+        }
+      }).catch((err) => {
+        if (token === renderToken) {
+          $('lbImage')?.classList.remove('is-preview');
+          UI.toast((err && err.status === 429 && err.message) ? err.message : t('hero.originalLoadFailed'), 'err');
+        }
+      });
+    } else {
+      // 背景氛围模糊色：复用极小 160px 缩略图，零额外带宽即可匹配当前图片主色调。
+      if (ambient) {
+        ambient.style.backgroundImage = `url("${API.imageUrl(item, 160)}")`;
+      }
+      img.classList.add('is-preview');
+      img.src = previewUrl;
+      img.alt = item.name || '';
+
+      if (!item.size || item.size > 600 * 1024) {
+        const sharpW = lightboxSharpWidth(item);
+        const sharp = new Image();
+        sharp.decoding = 'async';
+        sharp.onload = async () => {
           if (token !== renderToken || fullReady) return;
-          img.src = sharp.src;
-          img.classList.remove('is-preview');
+          await sharp.decode().catch(() => {});
+          requestAnimationFrame(() => {
+            if (token !== renderToken || fullReady) return;
+            swapImageEl(sharp);
+          });
+        };
+        sharp.src = API.imageUrl(item, sharpW);
+      }
+
+      const full = new Image();
+      full.decoding = 'async';
+      full.onload = async () => {
+        if (token !== renderToken) return;
+        fullReady = true;
+        await full.decode().catch(() => {});
+        requestAnimationFrame(() => {
+          if (token !== renderToken) return;
+          swapImageEl(full);
         });
       };
-      sharp.src = API.imageUrl(item.id, sharpW);
+      full.onerror = () => {
+        if (token === renderToken) {
+          $('lbImage')?.classList.remove('is-preview');
+          UI.toast(t('hero.originalLoadFailed'), 'err');
+        }
+      };
+      full.src = fullUrl;
     }
-
-    const full = new Image();
-    full.decoding = 'async';
-    full.onload = async () => {
-      if (token !== renderToken) return;
-      fullReady = true;
-      await full.decode().catch(() => {});
-      requestAnimationFrame(() => {
-        if (token !== renderToken) return;
-        img.src = fullUrl;
-        img.classList.remove('is-preview');
-      });
-    };
-    full.onerror = () => {
-      if (token === renderToken) img.classList.remove('is-preview');
-    };
-    full.src = fullUrl;
 
     const likeHost = $('lbLike');
     if (likeHost && window.Auth) {
@@ -178,7 +213,13 @@
     if ((mode === 'list' || mode === 'series') && items.length > 1) {
       [index + 1, index - 1].forEach((i) => {
         const neighbor = items[(i + items.length) % items.length];
-        if (neighbor) { const pre = new Image(); pre.src = API.imageUrl(neighbor.id, 160); }
+        if (!neighbor) return;
+        if (window.SakuraMedia && SakuraMedia.shouldDecrypt(neighbor)) {
+          SakuraMedia.resolveUrl(neighbor, 160).catch(() => {});
+        } else {
+          const pre = new Image();
+          pre.src = API.imageUrl(neighbor, 160);
+        }
       });
     }
   }
@@ -299,7 +340,11 @@
 
   async function copyItemLink(item) {
     if (!item) return;
-    const url = new URL(API.imageUrl(item.id), location.origin).toString();
+    if (item.mediaEnc) {
+      UI.toast(t('hero.originalLoadFailed'), '');
+      return;
+    }
+    const url = new URL(API.imageUrl(item), location.origin).toString();
     if (await UI.copyText(url)) {
       UI.toast(t('common.copied'), 'ok');
     } else {
@@ -522,8 +567,12 @@
 
         const downloadEntry = mkItem('download', t('lightbox.download'), () => {
           if (!currentItem) return;
+          if (window.SakuraMedia && SakuraMedia.shouldDecrypt(currentItem)) {
+            SakuraMedia.download(currentItem).catch((e) => UI.toast(e?.message || t('hero.originalLoadFailed'), 'err'));
+            return;
+          }
           const a = document.createElement('a');
-          a.href = API.imageUrl(currentItem.id);
+          a.href = API.imageUrl(currentItem);
           a.download = currentItem.name;
           document.body.appendChild(a);
           a.click();

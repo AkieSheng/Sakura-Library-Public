@@ -36,7 +36,7 @@ static bool is_cross_site_origin(const http::Request& req) {
     auto slash = origin_host.find('/');
     if (slash != std::string::npos) origin_host = origin_host.substr(0, slash);
     std::string req_host = req.header("host");
-    if (req_host.empty()) return false;
+    if (req_host.empty()) return true;
     return core::to_lower_ascii(origin_host) != core::to_lower_ascii(req_host);
 }
 
@@ -45,11 +45,21 @@ Router::Router(core::Store& store) : store_(store) {}
 Router::Identity Router::resolve_identity(const http::Request& req) {
     Identity id;
     std::string base_key;
+    std::string user_key;
+    std::string site_ver;
+    std::unordered_map<std::string, std::string> lock_versions;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> lock_hash_versions;
     {
         std::shared_lock lk(store_.mutex());
         base_key = store_.admin_.session_key;
+        user_key = effective_user_signing_key(store_.admin_);
+        site_ver = store_.settings_.site_access_version;
+        for (const auto& lock : store_.folder_locks_) {
+            const auto lkey = core::to_lower_ascii(lock.folder);
+            lock_versions[lkey] = lock.version;
+            lock_hash_versions[crypto::sha256_hex(lkey).substr(0, 16)] = {lkey, lock.version};
+        }
     }
-    const std::string user_key = user_signing_key(base_key);
     int64_t now = unix_now();
 
     auto atok = req.cookie("sakura_session");
@@ -90,6 +100,7 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
                         id.user_id = u->id;
                         id.username = u->username;
                         id.user_salt = u->salt;
+                        id.user_sid = string_field(j, "sid");
                         const auto hv_it = j.find("hv");
                         id.human_verified = (hv_it != j.end() && hv_it->is_boolean()) ? hv_it->get<bool>() : true;
                     }
@@ -97,7 +108,306 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
             }
         }
     }
+    if (id.is_admin) {
+        id.site_unlocked = true;
+    } else if (!site_ver.empty()) {
+        const auto stok = req.cookie("sakura_site_unlock");
+        if (!stok.empty()) {
+            std::string payload;
+            if (crypto::verify_token(user_key, stok, payload)) {
+                const auto j = json::parse(payload, nullptr, false);
+                if (j.is_object()) {
+                    const auto exp_it = j.find("exp");
+                    const int64_t exp = (exp_it != j.end() && exp_it->is_number_integer()) ? exp_it->get<int64_t>() : 0;
+                    if (string_field(j, "role") == "site_unlock" && exp > now && string_field(j, "ver") == site_ver) {
+                        id.site_unlocked = true;
+                        const auto sid = string_field(j, "sid");
+                        if (!sid.empty()) id.unlock_sid = sid;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!lock_versions.empty()) {
+        const auto vtok = req.cookie("sakura_vault");
+        if (!vtok.empty()) {
+            std::string payload;
+            if (crypto::verify_token(user_key, vtok, payload)) {
+                const auto j = json::parse(payload, nullptr, false);
+                if (j.is_object()) {
+                    const auto exp_it = j.find("exp");
+                    const int64_t exp = (exp_it != j.end() && exp_it->is_number_integer()) ? exp_it->get<int64_t>() : 0;
+                    const auto locks_it = j.find("locks");
+                    if (string_field(j, "role") == "vault" && exp > now && locks_it != j.end()) {
+                        const auto sid = string_field(j, "sid");
+                        if (id.unlock_sid.empty() && !sid.empty()) id.unlock_sid = sid;
+                        const auto record_unlocked = [&](const std::string& lkey) {
+                            if (id.unlocked_folders.insert(lkey).second) {
+                                id.unlocked_folder_order.push_back(lkey);
+                            }
+                        };
+                        if (locks_it->is_array()) {
+                            size_t count = 0;
+                            for (const auto& pair : *locks_it) {
+                                if (count >= 32) break;
+                                if (!pair.is_array() || pair.size() != 2 || !pair[0].is_string() || !pair[1].is_string()) continue;
+                                ++count;
+                                const auto hit = lock_hash_versions.find(pair[0].get<std::string>());
+                                if (hit != lock_hash_versions.end() && !hit->second.second.empty() &&
+                                    hit->second.second == pair[1].get<std::string>()) {
+                                    record_unlocked(hit->second.first);
+                                }
+                            }
+                        } else if (locks_it->is_object()) {
+                            size_t count = 0;
+                            for (auto it = locks_it->begin(); it != locks_it->end() && count < 32; ++it, ++count) {
+                                if (!it.value().is_string()) continue;
+                                const auto vit = lock_versions.find(core::to_lower_ascii(it.key()));
+                                if (vit != lock_versions.end() && !vit->second.empty() && vit->second == it.value().get<std::string>()) {
+                                    record_unlocked(vit->first);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 兼容历史解锁 Cookie（无 sid 字段）：稳定派生不透明会话标识以支撑签名 URL 绑定。
+    if (!id.is_admin && id.user_id.empty() && id.unlock_sid.empty() &&
+        (id.site_unlocked || !id.unlocked_folders.empty())) {
+        const auto stok = req.cookie("sakura_site_unlock");
+        const auto vtok = req.cookie("sakura_vault");
+        id.unlock_sid = crypto::sha256_hex(stok + "|" + vtok).substr(0, 32);
+    }
     return id;
+}
+
+static std::string mask_ip_for_log(const std::string& ip) {
+    if (const auto dot = ip.rfind('.'); dot != std::string::npos) {
+        return ip.substr(0, dot + 1) + "x";
+    }
+    if (const auto colon = ip.find(':'); colon != std::string::npos) {
+        const auto second = ip.find(':', colon + 1);
+        return ip.substr(0, second == std::string::npos ? colon + 1 : second + 1) + "x";
+    }
+    return "masked";
+}
+
+// IPv6 归并至 /64 前缀桶，防止同一网段轮换地址绕过配额。
+static std::string normalize_ip_bucket(const std::string& ip) {
+    if (ip.find(':') == std::string::npos) return ip;
+    std::string prefix;
+    size_t start = 0;
+    int groups = 0;
+    while (groups < 4 && start < ip.size()) {
+        const auto colon = ip.find(':', start);
+        if (colon == std::string::npos) {
+            if (!prefix.empty()) prefix += ':';
+            prefix += ip.substr(start);
+            break;
+        }
+        if (!prefix.empty()) prefix += ':';
+        prefix += ip.substr(start, colon - start);
+        start = colon + 1;
+        ++groups;
+    }
+    return prefix + "::/64";
+}
+
+static std::string media_signing_subkey(const std::string& user_key) {
+    return crypto::sha256_hex("media-url-v1|" + user_key);
+}
+
+std::string Router::media_session_fp(const Identity& id) const {
+    if (!id.user_id.empty()) {
+        const std::string binding = !id.user_sid.empty()
+            ? id.user_sid
+            : crypto::sha256_hex(id.user_salt).substr(0, 12);
+        return "u:" + id.user_id + ":" + binding;
+    }
+    if (!id.unlock_sid.empty()) {
+        return "v:" + id.unlock_sid;
+    }
+    return "";
+}
+
+void Router::sign_card_urls_locked(json& card, const Identity& id, bool site_locked, const std::string& sign_key) const {
+    if (id.is_admin || !card.is_object()) return;
+    const auto id_it = card.find("id");
+    if (id_it == card.end() || !id_it->is_string()) return;
+    const std::string img_id = id_it->get<std::string>();
+    if (img_id.empty() || img_id.find('|') != std::string::npos) return;
+
+    const std::string folder = string_field(card, "folder");
+    const bool visible = !card.contains("visible") || !card["visible"].is_boolean() || card["visible"].get<bool>();
+    bool has_category = false;
+    if (const auto tags_it = card.find("tags"); tags_it != card.end() && tags_it->is_array()) {
+        for (const auto& t : *tags_it) {
+            if (t.is_string() && core::is_display_category_tag(t.get<std::string>())) {
+                has_category = true;
+                break;
+            }
+        }
+    }
+    const bool is_restricted = site_locked || !visible || has_category || store_.is_folder_locked_locked(folder);
+    if (!is_restricted) return;
+
+    const std::string fp = media_session_fp(id);
+    if (fp.empty()) return;
+    const int64_t exp = unix_now() + 1800;
+    const std::string sig = crypto::hmac_sha256_base64url(
+        media_signing_subkey(sign_key),
+        "media-url-v1|" + img_id + "|" + fp + "|" + std::to_string(exp)).substr(0, 22);
+    const std::string q = "?exp=" + std::to_string(exp) + "&sig=" + sig;
+    card["mediaExp"] = exp;
+    card["mediaSig"] = sig;
+    if (store_.settings_.encrypt_restricted_media) card["mediaEnc"] = true;
+    for (const char* key : {"thumb", "medium", "small", "full"}) {
+        if (auto it = card.find(key); it != card.end() && it->is_string()) {
+            const auto val = it->get<std::string>();
+            if (val.find('?') == std::string::npos) *it = val + q;
+        }
+    }
+}
+
+void Router::sign_cards_array(json& items, const Identity& id) const {
+    if (id.is_admin || !items.is_array() || items.empty()) return;
+    std::shared_lock lk(store_.mutex());
+    const bool site_locked = store_.is_site_locked_locked();
+    const std::string sign_key = effective_user_signing_key(store_.admin_);
+    for (auto& card : items) {
+        sign_card_urls_locked(card, id, site_locked, sign_key);
+    }
+}
+
+bool Router::verify_media_signature(const http::Request& req, const Identity& id,
+                                    const std::string& img_id, const std::string& sign_key) const {
+    if (img_id.empty() || img_id.find('|') != std::string::npos) return false;
+    const std::string exp_str = req.query_param("exp");
+    const std::string sig = req.query_param("sig");
+    if (exp_str.empty() || sig.size() != 22) return false;
+    const uint64_t exp = sakura::util::parse_u64(exp_str, 0);
+    if (exp == 0 || exp_str != std::to_string(exp)) return false;
+    const uint64_t now = static_cast<uint64_t>(std::max<int64_t>(0, unix_now()));
+    if (exp < now || exp > now + 1860) return false;
+    const std::string fp = media_session_fp(id);
+    if (fp.empty()) return false;
+    const std::string expected = crypto::hmac_sha256_base64url(
+        media_signing_subkey(sign_key),
+        "media-url-v1|" + img_id + "|" + fp + "|" + exp_str).substr(0, 22);
+    return crypto::constant_time_eq(sig, expected);
+}
+
+bool Router::encrypt_media_file_to_response(const http::Request& req, http::Response& resp,
+                                            const Identity& id, const std::string& sign_key,
+                                            const std::string& file_path, const std::string& orig_mime) const {
+    const auto fs_path = path_from_utf8(file_path);
+    std::error_code ec;
+    const auto fsize = fs::file_size(fs_path, ec);
+    if (ec || fsize > 64ULL * 1024 * 1024) {
+        resp.file_path.clear();
+        err_json(resp, 500, "加密响应读取失败");
+        return false;
+    }
+    const auto file_len = static_cast<size_t>(fsize);
+    if (req.method == "HEAD") {
+        resp.file_path.clear();
+        resp.body.clear();
+        resp.head_content_length = static_cast<int64_t>(32 + file_len);
+        resp.status = 200;
+        resp.content_type = "application/octet-stream";
+        resp.set_header("X-Sakura-Enc", "aes-256-gcm-v1");
+        resp.set_header("X-Sakura-Mime", orig_mime);
+        resp.set_header("Accept-Ranges", "none");
+        resp.set_header("Cache-Control", "private, no-store");
+        return true;
+    }
+    std::ifstream in(fs_path, std::ios::binary);
+    if (!in) {
+        resp.file_path.clear();
+        err_json(resp, 500, "加密响应读取失败");
+        return false;
+    }
+    // 单次分配并原地 AES-256-GCM 加密，避免 3 倍内存峰值：[4B "SKG1"][12B IV][密文][16B tag]。
+    std::string body(4 + 12 + file_len + 16, '\0');
+    if (file_len > 0 && !in.read(body.data() + 16, static_cast<std::streamsize>(file_len))) {
+        resp.file_path.clear();
+        err_json(resp, 500, "加密响应读取失败");
+        return false;
+    }
+    const auto enc_key = crypto::sha256_bytes("media-enc-v1|" + sign_key + "|" + media_session_fp(id));
+    uint8_t* iv_ptr = reinterpret_cast<uint8_t*>(body.data() + 4);
+    uint8_t* ct_ptr = reinterpret_cast<uint8_t*>(body.data() + 16);
+    uint8_t* tag_ptr = reinterpret_cast<uint8_t*>(body.data() + 16 + file_len);
+    if (!crypto::aes256_gcm_encrypt_inplace(enc_key, ct_ptr, file_len, iv_ptr, tag_ptr)) {
+        resp.file_path.clear();
+        err_json(resp, 500, "加密响应生成失败");
+        return false;
+    }
+    body.replace(0, 4, "SKG1", 4);
+    resp.file_path.clear();
+    resp.status = 200;
+    resp.content_type = "application/octet-stream";
+    resp.body = std::move(body);
+    resp.set_header("X-Sakura-Enc", "aes-256-gcm-v1");
+    resp.set_header("X-Sakura-Mime", orig_mime);
+    resp.set_header("Accept-Ranges", "none");
+    resp.set_header("Cache-Control", "private, no-store");
+    return true;
+}
+
+bool Router::enforce_restricted_media_quota(const http::Request& req, http::Response& resp,
+                                            const Identity& id, std::string_view kind) {
+    if (id.is_admin) return true;
+    const std::string ip = resolved_client_ip(req);
+    const std::string ip_bucket = normalize_ip_bucket(ip);
+    const std::string subject = !id.user_id.empty()
+        ? ("u:" + id.user_id)
+        : (!id.unlock_sid.empty() ? ("v:" + id.unlock_sid) : "anon");
+    const std::string bucket_base = "rm:" + std::string(kind) + ":" + subject + ":" + ip_bucket;
+    int retry = 0;
+    bool allowed = true;
+    if (kind == "thumb") {
+        allowed = media_limiter_.allow(bucket_base + ":60", 180, 60, retry);
+        if (allowed && !id.user_id.empty()) {
+            int acc_retry = 0;
+            allowed = media_limiter_.allow("rm_acc:thumb:" + id.user_id, 240, 60, acc_retry);
+            retry = std::max(retry, acc_retry);
+        } else if (allowed && id.user_id.empty()) {
+            int ip_retry = 0;
+            allowed = media_limiter_.allow("rm_ip:thumb:" + ip_bucket, 360, 60, ip_retry);
+            retry = std::max(retry, ip_retry);
+        }
+    } else if (kind == "full") {
+        int retry_long = 0;
+        allowed = media_limiter_.allow(bucket_base + ":600", 120, 600, retry_long) &&
+                  media_limiter_.allow(bucket_base + ":60", 30, 60, retry);
+        retry = std::max(retry, retry_long);
+        if (allowed && !id.user_id.empty()) {
+            int acc_retry = 0;
+            allowed = media_limiter_.allow("rm_acc:full:" + id.user_id, 40, 60, acc_retry);
+            retry = std::max(retry, acc_retry);
+        }
+    } else {
+        allowed = media_limiter_.allow(bucket_base + ":60", 60, 60, retry);
+    }
+    if (allowed) return true;
+    retry = std::max(1, retry);
+    resp.set_header("Retry-After", std::to_string(retry));
+    ok_json(resp, {{"error", "访问受限内容过于频繁，请稍后再试"}, {"quotaExceeded", true}}, 429);
+    int log_retry = 0;
+    if (media_limiter_.allow("rm_log:" + subject + ":" + ip_bucket, 1, 10, log_retry)) {
+        const std::string safe_subject = !id.user_id.empty()
+            ? ("u:" + id.user_id.substr(0, std::min<size_t>(8, id.user_id.size())))
+            : (!id.unlock_sid.empty() ? "vault" : "anon");
+        std::cerr << "[security] restricted-media quota exceeded subject=" << safe_subject
+                  << " ip=" << mask_ip_for_log(ip)
+                  << " kind=" << kind
+                  << " retry=" << retry << "s\n";
+    }
+    return false;
 }
 
 void Router::resolve_rating(const Identity& id, bool& unrestricted, std::unordered_set<std::string>& allowed) {
@@ -252,7 +562,7 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
             std::string fp_key;
             {
                 std::shared_lock lk(store_.mutex());
-                fp_key = user_signing_key(store_.admin_.session_key);
+                fp_key = effective_user_signing_key(store_.admin_);
             }
             const std::string prev_tok = req.cookie("sakura_ip_fp");
             bool had_valid_fp = false;
@@ -343,12 +653,77 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
         }
     }
 
+    bool hide_search = true;
+    bool site_locked = false;
+    {
+        std::shared_lock lk(store_.mutex());
+        hide_search = store_.settings_.hide_from_search;
+        site_locked = store_.is_site_locked_locked();
+    }
+    if (hide_search) resp.set_header("X-Robots-Tag", "noindex, nofollow");
+    if (hide_search && core::to_lower_ascii(req.path) == "/robots.txt" && (req.method == "GET" || req.method == "HEAD")) {
+        resp.text(200, "User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8");
+        resp.set_header("Cache-Control", "no-store");
+        return;
+    }
+
     Identity id = resolve_identity(req);
+    const bool worker_ok = autotag_worker_authorized(store_, req);
+    if (site_locked && !id.is_admin && !id.site_unlocked && !worker_ok) {
+        const bool is_static_shell = (req.method == "GET" || req.method == "HEAD") &&
+            (req.path == "/" || req.path == "/index.html" || req.path == "/favicon.ico" ||
+             req.path == "/img/favicon.svg" || req.path.rfind("/css/", 0) == 0 ||
+             req.path.rfind("/i18n/", 0) == 0 || req.path.rfind("/js/", 0) == 0);
+        const bool is_allowed_api =
+            (req.method == "GET" && (req.path == "/api/health" || req.path == "/api/visitor/settings" || req.path == "/api/admin/session")) ||
+            (req.method == "POST" && (req.path == "/api/visitor/site-unlock" || req.path == "/api/visitor/clearance-reset" || req.path == "/api/admin/login"));
+        if (req.path == "/api/health" && req.method == "GET") {
+            ok_json(resp, {{"ok", true}, {"locked", true}});
+            return;
+        }
+        if (req.path == "/api/visitor/settings" && req.method == "GET") {
+            const auto s = store_.settings_copy();
+            ok_json(resp, {
+                {"siteName", s.site_name},
+                {"siteNameEn", s.site_name_en},
+                {"tagline", s.tagline},
+                {"version", s.version},
+                {"siteLocked", true},
+                {"siteAccessMode", s.site_access_mode},
+                {"siteAccessHint", s.site_access_hint},
+                {"siteAccessConfigured", true},
+                {"hideFromSearch", s.hide_from_search},
+                {"backgroundUrl", nullptr},
+            });
+            return;
+        }
+        if (!is_static_shell && !is_allowed_api) {
+            if (req.path.rfind("/api/", 0) == 0) {
+                ok_json(resp, {{"error", "站点已加密，请输入访问口令"}, {"siteLocked", true}}, 401);
+            } else {
+                resp.text(404, "Not Found");
+                resp.set_header("Cache-Control", "no-store");
+            }
+            return;
+        }
+    }
     if (handle_media(req, resp, id)) return;
 
-    if (req.method == "POST" && (req.path == "/api/admin/login" || req.path == "/api/user/login")) {
+    if (req.method == "POST" && (req.path == "/api/admin/login" || req.path == "/api/user/login" ||
+                                 req.path == "/api/visitor/site-unlock" || req.path == "/api/visitor/folder-unlock")) {
         auto now = unix_now();
         auto key = req.path + ":" + resolved_client_ip(req);
+        const bool is_folder_unlock = req.path == "/api/visitor/folder-unlock";
+        if (is_folder_unlock) {
+            const auto preview_body = json::parse(req.body, nullptr, false);
+            if (preview_body.is_object()) {
+                std::string f = util::trim(string_field(preview_body, "folder"));
+                std::replace(f.begin(), f.end(), '\\', '/');
+                while (!f.empty() && f.front() == '/') f.erase(f.begin());
+                while (!f.empty() && f.back() == '/') f.pop_back();
+                if (!f.empty()) key += ":" + core::to_lower_ascii(f);
+            }
+        }
         {
             std::lock_guard guard(auth_mutex_);
             auto it = attempts_.find(key);
@@ -359,11 +734,14 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
             }
         }
         if (req.path == "/api/admin/login") handle_admin(req, resp, id);
-        else handle_user(req, resp, id);
+        else if (req.path == "/api/user/login") handle_user(req, resp, id);
+        else handle_visitor(req, resp, id);
+        const bool is_unlock_route = is_folder_unlock || req.path == "/api/visitor/site-unlock";
+        const bool count_failure = is_unlock_route ? (resp.status == 401 || resp.status == 404) : (resp.status != 200);
         std::lock_guard guard(auth_mutex_);
         if (resp.status == 200) {
             attempts_.erase(key);
-        } else {
+        } else if (count_failure) {
             if (attempts_.size() >= 16384) {
                 std::erase_if(attempts_, [&](const auto& kv) {
                     return kv.second.locked_until <= now &&
@@ -416,15 +794,23 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
 
     if (req.path == "/api/health" && req.method == "GET") {
         std::shared_lock lk(store_.mutex());
-        int tag_count = static_cast<int>(store_.list_tags_locked(false, true, {}, "").size());
+        const bool bypass = id.is_admin;
+        size_t image_count = 0;
+        if (bypass) {
+            image_count = store_.images_.size();
+        } else {
+            for (const auto& im : store_.images_) {
+                if (im.visible && !store_.is_folder_locked_locked(im.folder)) ++image_count;
+            }
+        }
+        int tag_count = static_cast<int>(store_.list_tags_locked(bypass, true, {}, "", false, 0, bypass).size());
         ok_json(resp, {
             {"ok", true},
-            {"images", store_.images_.size()},
+            {"images", image_count},
             {"tags", tag_count},
             {"revision", store_.revision_},
             {"lastIndexUtc", store_.last_index_utc_},
-            {"sourceRoot", utf8_path(store_.paths().source_root)},
-            {"sourceFiles", store_.images_.size()},
+            {"sourceFiles", image_count},
         });
         return;
     }
@@ -448,10 +834,17 @@ static json build_admin_folders_locked(const core::Store& store) {
         ++count;
         visible = visible || im.visible;
     }
+    for (const auto& lock : store.folder_locks_) {
+        fstats.try_emplace(lock.folder, 0, false);
+    }
     json folders = json::array();
     for (const auto& [name, stats] : fstats) {
-        folders.push_back({{"name", name}, {"count", stats.first}, {"visible", stats.second},
-                           {"isSeries", store.is_series_folder_locked(name)}});
+        const auto* lock = store.find_folder_lock_locked(name);
+        json entry = {{"name", name}, {"count", stats.first}, {"visible", stats.second},
+                      {"isSeries", store.is_series_folder_locked(name)},
+                      {"isLocked", lock != nullptr}};
+        if (lock && !lock->hint.empty()) entry["lockHint"] = lock->hint;
+        folders.push_back(std::move(entry));
     }
     return folders;
 }
@@ -610,7 +1003,7 @@ bool Router::handle_admin_library_meta(const http::Request& req, http::Response&
 
     if (req.path == "/api/admin/tags") {
         if (req.method == "GET") {
-            ok_json(resp, store_.list_tags(true, true, {}, "", true));
+            ok_json(resp, store_.list_tags(true, true, {}, "", true, 0, true));
             return true;
         }
         if (req.method == "POST") {
@@ -836,6 +1229,25 @@ bool Router::handle_admin_library_meta(const http::Request& req, http::Response&
 bool Router::handle_admin_site_and_users(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.path == "/api/admin/settings" && req.method == "POST") {
         auto body = parse_json_body(req);
+        std::string new_access_pw;
+        bool update_access_pw = false;
+        if (body.contains("siteAccessPassword") && body["siteAccessPassword"].is_string()) {
+            new_access_pw = body["siteAccessPassword"].get<std::string>();
+            if (!new_access_pw.empty()) {
+                if (sakura::util::utf8_codepoints(new_access_pw) < 4 || new_access_pw.size() > 128) {
+                    err_json(resp, 400, "整站访问口令长度需在 4 到 128 个字符之间");
+                    return true;
+                }
+                update_access_pw = true;
+            }
+        }
+        // 在锁外执行 PBKDF2，避免阻塞其他读请求。
+        std::string new_access_hash, new_access_salt;
+        if (update_access_pw) {
+            auto [h, s] = crypto::hash_password(new_access_pw);
+            new_access_hash = std::move(h);
+            new_access_salt = std::move(s);
+        }
         std::unique_lock lk(store_.mutex());
         auto next = store_.settings_;
         if (body.contains("siteName") && body["siteName"].is_string()) {
@@ -903,6 +1315,34 @@ bool Router::handle_admin_site_and_users(const http::Request& req, http::Respons
         if (body.contains("heroEnabled") && body["heroEnabled"].is_boolean()) next.hero_enabled = body["heroEnabled"];
         if (body.contains("showFilenames") && body["showFilenames"].is_boolean()) next.show_filenames = body["showFilenames"];
         if (body.contains("allowVideo") && body["allowVideo"].is_boolean()) next.allow_video = body["allowVideo"];
+        if (body.contains("hideFromSearch") && body["hideFromSearch"].is_boolean()) next.hide_from_search = body["hideFromSearch"];
+        if (body.contains("encryptRestrictedMedia") && body["encryptRestrictedMedia"].is_boolean())
+            next.encrypt_restricted_media = body["encryptRestrictedMedia"];
+        if (body.contains("stripRestrictedMetadata") && body["stripRestrictedMetadata"].is_boolean())
+            next.strip_restricted_metadata = body["stripRestrictedMetadata"];
+        if (body.contains("siteAccessHint") && body["siteAccessHint"].is_string()) {
+            auto hint = normalize_bio(body["siteAccessHint"].get<std::string>());
+            if (sakura::util::utf8_codepoints(hint) > 120) { err_json(resp, 400, "口令提示最多 120 个字"); return true; }
+            next.site_access_hint = std::move(hint);
+        }
+        if (update_access_pw) {
+            next.site_access_password_hash = std::move(new_access_hash);
+            next.site_access_salt = std::move(new_access_salt);
+            next.site_access_iterations = crypto::kDefaultPbkdf2Iterations;
+            next.site_access_version = crypto::random_hex(8);
+        }
+        if (body.contains("siteAccessMode") && body["siteAccessMode"].is_string()) {
+            const std::string mode = body["siteAccessMode"].get<std::string>();
+            if (mode != "off" && mode != "password") { err_json(resp, 400, "整站访问模式不合法"); return true; }
+            if (mode == "password" && next.site_access_password_hash.empty()) {
+                err_json(resp, 400, "首次开启整站口令时请先设置访问口令（至少 4 位）");
+                return true;
+            }
+            if (mode != next.site_access_mode) {
+                next.site_access_mode = mode;
+                next.site_access_version = crypto::random_hex(8);
+            }
+        }
         store_.settings_ = std::move(next);
         store_.save_settings_locked();
         ok_json(resp, {{"ok", true}, {"settings", store_.settings_json_locked()}});
@@ -931,6 +1371,10 @@ bool Router::handle_admin_site_and_users(const http::Request& req, http::Respons
         store_.admin_.iterations = crypto::kDefaultPbkdf2Iterations;
         store_.admin_.initial_password.clear();
         store_.admin_.password_changed_utc = core::now_utc_iso();
+        // 改密仅轮换管理员签名密钥；先固化旧的用户签名密钥，避免连坐踢掉全站普通用户。
+        if (store_.admin_.user_session_key.empty()) {
+            store_.admin_.user_session_key = user_signing_key(store_.admin_.session_key);
+        }
         store_.admin_.session_key = crypto::random_hex(32);
         store_.save_admin_locked();
         resp.add_header("Set-Cookie", make_cookie("sakura_session", "", 0, is_https_request(req)));

@@ -5,12 +5,27 @@
   const t = (key, params) => I18n.t(key, params);
   let tagAutocompleteId = 0;
 
+  function normalizeToastMessage(message) {
+    const clean = String(message ?? '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (/^(?:<!doctype|<html|<head|<body|<div|<script|<!--)/i.test(clean) ||
+        /<\/(?:html|body|div|script|head)>/i.test(clean)) {
+      return window.I18n ? window.I18n.t('common.requestFailed') : 'Request failed';
+    }
+    return clean.length > 180 ? clean.slice(0, 179) + '…' : clean;
+  }
+
   function toast(message, kind) {
     const host = document.getElementById('toasts');
     if (!host) return;
+    const text = normalizeToastMessage(message);
+    if (!text) return;
+    while (host.children && host.children.length >= 4 && host.firstChild) {
+      host.firstChild.remove();
+    }
     const el = document.createElement('div');
     el.className = 'toast ' + (kind || '');
-    el.textContent = message;
+    el.textContent = text;
     host.appendChild(el);
     setTimeout(() => { el.style.transition = 'opacity .35s'; el.style.opacity = '0'; }, 2300);
     setTimeout(() => el.remove(), 2800);
@@ -218,7 +233,7 @@
    */
   function thumbImage(item, options) {
     const opts = options || {};
-    const small = opts.small || (window.API && API.imageUrl(item.id, 320));
+    const small = opts.small || (window.API && API.imageUrl(item, 320));
     const big = Object.prototype.hasOwnProperty.call(opts, 'big')
       ? opts.big
       : null;
@@ -258,12 +273,20 @@
     });
 
     img.addEventListener('error', () => {
+      if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+        markBroken();
+        return;
+      }
       if (big && !showingSmall) return;
       if (smallTries < 2) {
         smallTries += 1;
-        const baseUrl = (smallTries === 2 && small.endsWith('.webp'))
-          ? small.replace(/\.webp$/, '.jpg')
-          : small;
+        let baseUrl = small;
+        if (smallTries === 2) {
+          const qIdx = small.indexOf('?');
+          const path = qIdx >= 0 ? small.slice(0, qIdx) : small;
+          const query = qIdx >= 0 ? small.slice(qIdx) : '';
+          if (path.endsWith('.webp')) baseUrl = path.replace(/\.webp$/, '.jpg') + query;
+        }
         const retryUrl = baseUrl + (baseUrl.indexOf('?') >= 0 ? '&' : '?') + 'retry=' + smallTries;
         setTimeout(() => { img.src = retryUrl; }, 350 * smallTries);
         return;
@@ -271,6 +294,13 @@
       markBroken();
     });
 
+    if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
+      SakuraMedia.resolveUrl(item, opts.width || 320).then((blobUrl) => {
+        if (blobUrl) img.src = blobUrl;
+        else markBroken();
+      }).catch(markBroken);
+      return img;
+    }
     img.src = small;
     return img;
   }
@@ -281,7 +311,7 @@
    */
   function initRipple() {
     if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const SEL = '.btn, .tab, .nav-item, .atab, .hero-topbar-item, .user-center-item, .tag-chip, .icon-btn, .hub-subtab, .seg-btn, .settings-seed-btn, .user-stat-card';
+    const SEL = '.btn, .tab, .nav-item, .atab, .hero-topbar-item, .user-center-item, .tag-chip, .icon-btn, .hub-subtab, .seg-btn, .settings-seed-btn, .settings-lang-btn, .user-stat-card';
     document.addEventListener('pointerdown', (event) => {
       if (event.button !== 0) return;
       const host = event.target && event.target.closest ? event.target.closest(SEL) : null;
@@ -407,19 +437,68 @@
     mkBtn('›', current + 1, { disabled: current >= total, aria: t('common.nextPage') });
   }
 
+  const customSelectControllers = new WeakMap();
+  let selectGlobalBound = false;
+
+  function closeAllCustomSelects(exceptWrap = null) {
+    document.querySelectorAll('.m3-select.is-open').forEach((other) => {
+      if (other === exceptWrap) return;
+      const ctrl = customSelectControllers.get(other);
+      if (ctrl) ctrl.close();
+      else {
+        other.classList.remove('is-open', 'is-align-right', 'is-drop-up');
+        const m = other.querySelector('.m3-select-menu');
+        if (m) m.classList.add('is-hidden');
+        const trig = other.querySelector('.m3-select-trigger');
+        if (trig) trig.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+
+  function bindGlobalSelectHandlers() {
+    if (selectGlobalBound) return;
+    selectGlobalBound = true;
+    document.addEventListener('click', (e) => {
+      const target = e.target;
+      document.querySelectorAll('.m3-select.is-open').forEach((wrap) => {
+        if (!target || !wrap.contains(target)) {
+          customSelectControllers.get(wrap)?.close();
+        }
+      });
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const openWrap = document.querySelector('.m3-select.is-open');
+      if (!openWrap) return;
+      const ctrl = customSelectControllers.get(openWrap);
+      if (ctrl) {
+        ctrl.close();
+        ctrl.trigger.focus();
+      }
+    });
+    window.addEventListener?.('i18n:changed', () => {
+      document.querySelectorAll('.m3-select').forEach((wrap) => {
+        customSelectControllers.get(wrap)?.sync();
+      });
+    });
+  }
+
   /**
    * M3 Expressive 自绘下拉菜单：
-   * 保留原生 <select>（含 id、value 与 change 事件，保证既有脚本与无障碍兼容），
-   * 视觉替换为圆角磨砂悬浮菜单，彻底告别浏览器默认蓝条下拉框。
+   * 保留原生 <select>（含 id、value、selectedOptions 与 change 事件，保证既有脚本与无障碍兼容），
+   * 视觉替换为圆角悬浮菜单，自动同步隐藏态、禁用态、语言切换与程序化 value 写入。
    */
   function enhanceSelect(select) {
-    if (!select || select.dataset.m3Enhanced === '1') return;
+    if (!select || !select.parentNode || select.dataset.m3Enhanced === '1' || select.dataset.m3Native === '1') return;
     select.dataset.m3Enhanced = '1';
     select.classList.add('sr-only');
     select.tabIndex = -1;
+    bindGlobalSelectHandlers();
 
     const wrap = document.createElement('div');
     wrap.className = 'm3-select';
+    if (select.id) wrap.dataset.selectId = select.id;
+    if (select.classList.contains('autotag-folder-select')) wrap.classList.add('m3-select-folder');
 
     const trigger = document.createElement('button');
     trigger.type = 'button';
@@ -440,20 +519,36 @@
     menu.setAttribute('role', 'listbox');
 
     const sync = () => {
-      const opt = select.options[select.selectedIndex] || select.options[0];
+      const hidden = select.classList.contains('is-hidden') || !!select.hidden;
+      wrap.classList.toggle('is-hidden', hidden);
+      if (hidden && wrap.classList.contains('is-open')) close();
+      const disabled = !!select.disabled;
+      trigger.disabled = disabled;
+      wrap.classList.toggle('is-disabled', disabled);
+      const ariaLabel = select.getAttribute('aria-label');
+      if (ariaLabel) {
+        trigger.setAttribute('aria-label', ariaLabel);
+        menu.setAttribute('aria-label', ariaLabel);
+      }
+
+      const opts = Array.from(select.options || []);
+      const opt = opts[select.selectedIndex] || opts.find((o) => o.value === select.value) || opts[0];
       label.textContent = opt ? opt.textContent : '';
       menu.textContent = '';
-      Array.from(select.options).forEach((o) => {
+      opts.forEach((o) => {
+        const selected = o === opt || o.value === select.value;
         const item = document.createElement('button');
         item.type = 'button';
-        item.className = 'm3-select-option' + (o.value === select.value ? ' is-selected' : '');
+        item.className = 'm3-select-option' + (selected ? ' is-selected' : '');
         item.setAttribute('role', 'option');
-        item.setAttribute('aria-selected', o.value === select.value ? 'true' : 'false');
+        item.setAttribute('aria-selected', selected ? 'true' : 'false');
+        item.disabled = !!o.disabled;
         const text = document.createElement('span');
+        text.className = 'm3-select-option-text';
         text.textContent = o.textContent;
         const mark = document.createElement('span');
         mark.className = 'm3-select-check';
-        mark.textContent = o.value === select.value ? '✓' : '';
+        mark.setAttribute('aria-hidden', 'true');
         item.append(text, mark);
         item.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -468,41 +563,97 @@
       });
     };
 
+    const positionMenu = () => {
+      wrap.classList.remove('is-align-right', 'is-drop-up');
+      if (!wrap.getBoundingClientRect || !menu.getBoundingClientRect) return;
+      const rect = wrap.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+      const sheet = wrap.closest ? wrap.closest('.sidebar') : null;
+      const bounds = sheet && sheet.getBoundingClientRect
+        ? sheet.getBoundingClientRect()
+        : { left: 8, right: vw - 8, top: 8, bottom: vh - 8 };
+      if (menuRect.right > bounds.right - 4 && rect.right - menuRect.width >= bounds.left) {
+        wrap.classList.add('is-align-right');
+      }
+      const spaceBelow = bounds.bottom - rect.bottom;
+      const spaceAbove = rect.top - bounds.top;
+      if (menuRect.height > spaceBelow - 8 && spaceAbove > spaceBelow) {
+        wrap.classList.add('is-drop-up');
+      }
+    };
+
     const close = () => {
-      wrap.classList.remove('is-open');
+      wrap.classList.remove('is-open', 'is-align-right', 'is-drop-up');
       menu.classList.add('is-hidden');
       trigger.setAttribute('aria-expanded', 'false');
     };
     const open = () => {
-      document.querySelectorAll('.m3-select.is-open').forEach((other) => {
-        if (other !== wrap) {
-          other.classList.remove('is-open');
-          const m = other.querySelector('.m3-select-menu');
-          if (m) m.classList.add('is-hidden');
-        }
-      });
+      if (select.disabled) return;
+      closeAllCustomSelects(wrap);
       sync();
       wrap.classList.add('is-open');
       menu.classList.remove('is-hidden');
       trigger.setAttribute('aria-expanded', 'true');
+      positionMenu();
       const cur = menu.querySelector('.is-selected');
-      if (cur) cur.scrollIntoView({ block: 'nearest' });
+      if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
     };
+
+    customSelectControllers.set(wrap, { close, sync, trigger });
 
     trigger.addEventListener('click', (e) => {
       e.stopPropagation();
       if (wrap.classList.contains('is-open')) close();
       else open();
     });
-    document.addEventListener('click', (e) => {
-      if (!wrap.contains(e.target)) close();
+    trigger.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!wrap.classList.contains('is-open')) open();
+        const items = Array.from(menu.querySelectorAll('.m3-select-option:not([disabled])'));
+        if (!items.length) return;
+        const curIdx = items.findIndex((it) => it.classList.contains('is-selected'));
+        const nextIdx = e.key === 'ArrowDown'
+          ? Math.min(items.length - 1, curIdx + 1)
+          : Math.max(0, (curIdx < 0 ? items.length : curIdx) - 1);
+        items[nextIdx]?.focus();
+      }
     });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && wrap.classList.contains('is-open')) close();
+    menu.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+      const items = Array.from(menu.querySelectorAll('.m3-select-option:not([disabled])'));
+      if (!items.length) return;
+      e.preventDefault();
+      const idx = items.indexOf(document.activeElement);
+      let next = 0;
+      if (e.key === 'ArrowDown') next = Math.min(items.length - 1, idx + 1);
+      else if (e.key === 'ArrowUp') next = Math.max(0, idx - 1);
+      else if (e.key === 'End') next = items.length - 1;
+      items[next]?.focus();
     });
+
     select.addEventListener('change', sync);
-    const mo = new MutationObserver(sync);
-    mo.observe(select, { childList: true, subtree: true, attributes: true });
+    if (typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(sync);
+      mo.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'disabled', 'aria-label'] });
+    }
+    // 拦截脚本直接写入 select.value / select.selectedIndex（例如清除筛选时不会派发 change 事件）
+    const proto = typeof HTMLSelectElement === 'function' ? HTMLSelectElement.prototype : null;
+    for (const prop of ['value', 'selectedIndex']) {
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null;
+      if (desc && desc.get && desc.set) {
+        Object.defineProperty(select, prop, {
+          configurable: true,
+          get() { return desc.get.call(this); },
+          set(v) {
+            desc.set.call(this, v);
+            sync();
+          },
+        });
+      }
+    }
 
     wrap.append(trigger, menu);
     select.parentNode.insertBefore(wrap, select.nextSibling);
@@ -511,7 +662,7 @@
 
   function initCustomSelects() {
     const run = () => {
-      document.querySelectorAll('#sortSelect, #adminFolderFilter, #adminSort, #adminPageSize').forEach(enhanceSelect);
+      document.querySelectorAll('select').forEach(enhanceSelect);
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
     else run();
@@ -530,7 +681,7 @@
   }
 
   function syncModalScroll() {
-    const anyModal = Array.from(document.querySelectorAll('.auth-modal, #lightbox'))
+    const anyModal = Array.from(document.querySelectorAll('.auth-modal, #lightbox, #siteLockOverlay'))
       .some((el) => !el.classList.contains('is-hidden'));
     const drawerOpen = document.body.classList.contains('nav-drawer-open') || document.body.classList.contains('sidebar-open');
     document.body.style.overflow = (anyModal || drawerOpen) ? 'hidden' : '';
@@ -543,6 +694,8 @@
       ['tagSuggestModal', 'tagSuggestClose'],
       ['directTagModal', 'directTagClose'],
       ['deleteSuggestModal', 'deleteSuggestClose'],
+      ['folderUnlockModal', 'folderUnlockClose'],
+      ['folderLockAdminModal', 'folderLockAdminClose'],
       ['authModal', 'authClose'],
     ];
     document.addEventListener('keydown', (event) => {

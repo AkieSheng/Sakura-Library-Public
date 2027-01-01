@@ -65,8 +65,10 @@
     fig.setAttribute('role', 'button');
     fig.setAttribute('aria-label', t('gallery.imageAria', { name: item.name, folder: item.folder }));
 
+    const thumbW = cardThumbWidth();
     const img = UI.thumbImage(item, {
-      small: API.imageUrl(item.id, cardThumbWidth()),
+      small: API.imageUrl(item, thumbW),
+      width: thumbW,
       big: null,
       priority: index < 10 ? 'high' : 'low',
     });
@@ -168,6 +170,20 @@
   async function loadFolders() {
     try {
       folderCounts = await API.folders();
+      if (state.folder) {
+        const cur = state.folder.toLowerCase();
+        const blocked = folderCounts.some((entry) => {
+          if (!entry.locked || entry.unlocked) return false;
+          const key = String(entry.name || '').toLowerCase();
+          return cur === key || cur.startsWith(key + '/');
+        });
+        if (blocked) {
+          state.folder = '';
+          state.page = 1;
+          renderActiveFilters();
+          load();
+        }
+      }
       renderTagList();
     } catch (err) {
       console.error(err);
@@ -220,6 +236,69 @@
     return item;
   }
 
+  let pendingUnlockFolder = null;
+  let lastUnlockTrigger = null;
+
+  function openFolderUnlockModal(entry) {
+    const modal = $('folderUnlockModal');
+    if (!modal) return;
+    pendingUnlockFolder = entry;
+    lastUnlockTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    $('folderUnlockTitle').textContent = t('folderLock.titleWithName', { folder: entry.name }, `解锁目录「${entry.name}」`);
+    const hintEl = $('folderUnlockHint');
+    if (hintEl) {
+      hintEl.textContent = entry.hint || '';
+      hintEl.classList.toggle('is-hidden', !entry.hint);
+    }
+    $('folderUnlockInput').value = '';
+    $('folderUnlockError').textContent = '';
+    modal.classList.remove('is-hidden');
+    UI.syncModalScroll();
+    $('folderUnlockInput').focus();
+  }
+
+  function closeFolderUnlockModal() {
+    $('folderUnlockModal')?.classList.add('is-hidden');
+    pendingUnlockFolder = null;
+    UI.syncModalScroll();
+    if (lastUnlockTrigger && lastUnlockTrigger.isConnected) lastUnlockTrigger.focus();
+    lastUnlockTrigger = null;
+  }
+
+  function bindFolderUnlockModal() {
+    const form = $('folderUnlockForm');
+    if (!form || form.dataset.bound) return;
+    form.dataset.bound = '1';
+    $('folderUnlockClose')?.addEventListener('click', closeFolderUnlockModal);
+    $('folderUnlockCancel')?.addEventListener('click', closeFolderUnlockModal);
+    $('folderUnlockBackdrop')?.addEventListener('click', closeFolderUnlockModal);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!pendingUnlockFolder) return;
+      const btn = $('folderUnlockSubmit');
+      const err = $('folderUnlockError');
+      const input = $('folderUnlockInput');
+      err.textContent = '';
+      btn.disabled = true;
+      try {
+        const folderName = pendingUnlockFolder.name;
+        await API.folderUnlock(folderName, input.value);
+        closeFolderUnlockModal();
+        UI.toast(t('folderLock.unlockedToast', { folder: folderName }, `已解锁目录「${folderName}」`), 'ok');
+        await loadFolders();
+        toggleFolder(folderName);
+      } catch (e) {
+        err.textContent = e?.message || t('folderLock.wrongPassword', undefined, '目录访问密码不正确');
+        if (input) {
+          input.value = '';
+          input.focus();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   function renderFolderTree(host, needle) {
     const roots = new Map();
     for (const entry of folderCounts) {
@@ -239,14 +318,21 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'tag-chip folder-chip';
+      const isLocked = !!entry.locked && !entry.unlocked;
+      const isUnlockedVault = !!entry.locked && !!entry.unlocked;
+      if (isLocked) btn.classList.add('is-vault-locked');
       const active = state.folder === entry.name;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', String(active));
-      btn.title = t('gallery.folderFilterHint', undefined, '按目录筛选');
+      btn.title = isLocked
+        ? t('folderLock.clickToUnlock', undefined, '点击输入密码解锁')
+        : t('gallery.folderFilterHint', undefined, '按目录筛选');
       const icon = document.createElement('span');
       icon.className = 'tag-kind';
-      icon.textContent = entry.isSeries ? '📚' : '📁';
-      if (entry.isSeries) icon.title = t('gallery.seriesFolder', undefined, '合集');
+      icon.textContent = isLocked ? '🔒' : (isUnlockedVault ? '🔓' : (entry.isSeries ? '📚' : '📁'));
+      if (isLocked) icon.title = t('folderLock.badgeLocked', undefined, '已加密');
+      else if (isUnlockedVault) icon.title = t('folderLock.badgeUnlocked', undefined, '已解锁');
+      else if (entry.isSeries) icon.title = t('gallery.seriesFolder', undefined, '合集');
       btn.appendChild(icon);
       const at = needle ? label.toLowerCase().indexOf(needle) : -1;
       if (at >= 0) {
@@ -256,9 +342,40 @@
       } else {
         btn.append(label);
       }
-      appendCount(btn, entry.count);
-      btn.addEventListener('click', () => toggleFolder(entry.name));
+      if (!isLocked) appendCount(btn, entry.count);
+      btn.addEventListener('click', () => {
+        if (isLocked) openFolderUnlockModal(entry);
+        else toggleFolder(entry.name);
+      });
       row.appendChild(btn);
+      if (isUnlockedVault && !(window.Auth && Auth.isAdmin)) {
+        const relock = document.createElement('button');
+        relock.type = 'button';
+        relock.className = 'tag-chip folder-relock-btn';
+        relock.textContent = t('folderLock.relock', undefined, '上锁');
+        relock.title = t('folderLock.relockHint', { folder: entry.name }, `重新锁定 ${entry.name}`);
+        relock.setAttribute('aria-label', relock.title);
+        relock.addEventListener('click', async (event) => {
+          event.stopPropagation();
+          if (relock.disabled) return;
+          relock.disabled = true;
+          try {
+            await API.folderLock(entry.name);
+            if (state.folder === entry.name || state.folder.startsWith(entry.name + '/')) {
+              state.folder = '';
+              state.page = 1;
+              renderActiveFilters();
+            }
+            UI.toast(t('folderLock.relockedToast', { folder: entry.name }, `已重新锁定「${entry.name}」`), 'ok');
+            await Promise.all([loadFolders(), loadTags(), load()]);
+          } catch (err) {
+            UI.toast(err.message, 'err');
+          } finally {
+            if (relock.isConnected) relock.disabled = false;
+          }
+        });
+        row.appendChild(relock);
+      }
       return row;
     };
 
@@ -526,6 +643,15 @@
     if (state.exclude.length) parts.push(t('gallery.excludeFilter', { tags: state.exclude.map((tag) => '#' + tagText(tag)).join(t('common.listSeparator')) }));
     if (state.folder) parts.push(t('gallery.folderFilter', { folder: state.folder }));
     if (state.q.trim()) parts.push(t('gallery.searchFilter', { query: state.q.trim() }));
+    if (state.orientation) {
+      const label = $('orientationSelect')?.selectedOptions?.[0]?.textContent.trim() || state.orientation;
+      parts.push(t('gallery.orientationFilter', { orientation: label }, `方向：${label}`));
+    }
+    if (state.minRes) {
+      const label = $('minResSelect')?.selectedOptions?.[0]?.textContent.trim() || state.minRes.toUpperCase();
+      parts.push(t('gallery.minResFilter', { res: label }, `最低分辨率：${label}`));
+    }
+    if (state.likedOnly) parts.push(t('gallery.likedOnly', undefined, '仅看已收藏'));
     const text = parts.length ? parts.join(' · ') : t('gallery.allImages');
     $('querySummary').textContent = text;
     $('resultCount').textContent = state.total ? t('gallery.resultCount', { total: state.total }) : '';
@@ -585,6 +711,11 @@
       updateSummary();
       state.loaded = true;
     } catch (err) {
+      // 首次加载或空列表请求失败时清掉骨架占位，避免界面停留在无限加载骨架。
+      if (!state.items.length) {
+        grid.textContent = '';
+        $('empty')?.classList.remove('is-hidden');
+      }
       // 图库现在对访客开放，401 不再是「没登录」的常态，而是会话刚好失效；照实报错。
       if (err.status === 401) {
         UI.toast(t('gallery.sessionExpired'), 'err');
@@ -646,11 +777,15 @@
           if (likedToggle) likedToggle.checked = false;
           renderActiveFilters();
         }
-        if (!state.items.length) return;
-        const grid = $('grid');
-        grid.textContent = '';
-        state.items.forEach((item, idx) => grid.appendChild(cardEl(item,
-          (it) => Lightbox.open(it, state.items, state.items.indexOf(it)), idx)));
+        const view = document.getElementById('view-browse');
+        const visible = !!view && !view.classList.contains('is-hidden');
+        if (!state.items.length && !state.loaded && !visible) return;
+        if (state.items.length) {
+          const grid = $('grid');
+          grid.textContent = '';
+          state.items.forEach((item, idx) => grid.appendChild(cardEl(item,
+            (it) => Lightbox.open(it, state.items, state.items.indexOf(it)), idx)));
+        }
         // 身份变了就重取一次：访客看到的是公开档，登录后可能有新的分级图片进来，
         // 退出登录则要退回公开档 —— 两件事都只能由服务端按新身份重新过滤。
         loadTags();
@@ -836,17 +971,28 @@
         }
       }, 220));
 
-      // 保存过滤条件，返回时保持
+      // 保存过滤条件，返回时保持（规整类型，避免陈旧/损坏状态导致界面与请求不一致）
+      const incognitoInit = (() => { try { return localStorage.getItem('sakura_incognito') === '1'; } catch (_) { return false; } })();
       try {
-        const saved = JSON.parse(sessionStorage.getItem('filters') || 'null');
-        if (saved) {
-          Object.assign(state, saved);
-          $('searchInput').value = state.q || '';
-          $('sortSelect').value = state.sort || 'random';
+        const saved = incognitoInit ? null : JSON.parse(sessionStorage.getItem('filters') || 'null');
+        if (saved && typeof saved === 'object') {
+          state.q = typeof saved.q === 'string' ? saved.q : '';
+          state.tags = Array.isArray(saved.tags) ? saved.tags.filter((x) => typeof x === 'string' && x) : [];
+          state.exclude = Array.isArray(saved.exclude) ? saved.exclude.filter((x) => typeof x === 'string' && x) : [];
+          state.folder = typeof saved.folder === 'string' ? saved.folder : '';
+          state.sort = typeof saved.sort === 'string' && saved.sort ? saved.sort : 'random';
+          state.page = Number.isInteger(saved.page) && saved.page > 0 ? saved.page : 1;
+          state.orientation = ['landscape', 'portrait', 'square'].includes(saved.orientation) ? saved.orientation : '';
+          state.minRes = ['2k', '4k'].includes(saved.minRes) ? saved.minRes : '';
+          state.tagMode = saved.tagMode === 'or' ? 'or' : 'and';
+          state.likedOnly = !!(saved.likedOnly && window.Auth && Auth.authenticated);
+          $('searchInput').value = state.q;
+          $('sortSelect').value = state.sort;
         }
-      } catch (_) { /* 忽略 */ }
+      } catch (_) { /* 忽略损坏的筛选缓存 */ }
       syncAdvancedFilterControls();
       renderActiveFilters();
+      bindFolderUnlockModal();
 
       // 首屏使用已恢复的筛选条件。访客也可加载公开图库。
       loadTags();
@@ -854,6 +1000,12 @@
       load();
 
       window.addEventListener('beforeunload', () => {
+        try {
+          if (localStorage.getItem('sakura_incognito') === '1') {
+            sessionStorage.removeItem('filters');
+            return;
+          }
+        } catch (_) { /* ignore */ }
         sessionStorage.setItem('filters', JSON.stringify({
           q: state.q, tags: state.tags, exclude: state.exclude, folder: state.folder, sort: state.sort, page: state.page,
           orientation: state.orientation, minRes: state.minRes, likedOnly: state.likedOnly, tagMode: state.tagMode,
@@ -879,6 +1031,8 @@
       const target = preferredPageSize();
       if (!target || target === state.pageSize) return;
       state.pageSize = target;
+      // 首屏 settings 返回前尚未完成首次加载时，保留恢复出的 page 并只同步目标分页大小，避免无意义二次重载。
+      if (!state.loaded) return;
       state.page = 1;
       load();
     },
@@ -889,6 +1043,24 @@
       loadTags();
       loadFolders();
       load();
+    },
+
+    clearFilters() {
+      state.q = '';
+      state.tags = [];
+      state.exclude = [];
+      state.folder = '';
+      state.orientation = '';
+      state.minRes = '';
+      state.likedOnly = false;
+      state.tagMode = 'and';
+      state.page = 1;
+      if ($('searchInput')) $('searchInput').value = '';
+      syncAdvancedFilterControls();
+      renderTagList();
+      renderActiveFilters();
+      try { sessionStorage.removeItem('filters'); } catch (_) { /* ignore */ }
+      if (state.loaded) { loadTags(); load(); }
     },
   };
 

@@ -76,10 +76,28 @@ struct SiteSettings {
     bool allow_video = false;
     bool show_filenames = false;
     bool hero_enabled = true;
-    std::string version = "v1.5";
+    std::string version = "v1.6";
     std::string tag_rules;
     std::string guide;
     std::string upload_rules;
+    std::string site_access_mode = "off"; // "off" 或 "password"
+    std::string site_access_password_hash;
+    std::string site_access_salt;
+    int site_access_iterations = 210000;
+    std::string site_access_version;
+    std::string site_access_hint;
+    bool hide_from_search = true;
+    bool encrypt_restricted_media = false;
+    bool strip_restricted_metadata = true;
+};
+
+struct FolderLock {
+    std::string folder;
+    std::string password_hash;
+    std::string salt;
+    int iterations = 210000;
+    std::string version;
+    std::string hint;
 };
 
 struct AdminAccount {
@@ -90,6 +108,7 @@ struct AdminAccount {
     std::string password_changed_utc;
     std::string initial_password;
     std::string session_key;
+    std::string user_session_key;
     bool has_rating_tags = false;
     std::vector<std::string> rating_tags;
 };
@@ -222,6 +241,9 @@ struct QueryParams {
     std::string tag_mode = "and";   // "and" | "or"
     bool collapse_series = false;
     bool exclude_series = false;
+    bool bypass_folder_locks = false;
+    bool exclude_locked_folders = false;
+    std::unordered_set<std::string> unlocked_folders;
 };
 
 struct TagVocabEntry {
@@ -327,6 +349,7 @@ public:
     bool start_phash_scan_async(int max_distance = 8);
     json phash_status() const;
     void prune_phash_groups_locked(const std::unordered_set<std::string>& removed_ids);
+    size_t prune_orphan_likes_locked();
 
     const Paths& paths() const { return paths_; }
 
@@ -343,12 +366,14 @@ public:
     std::string effective_upload_rules_locked() const;
 
     // 缩略图与背景图按需生成（并发安全，支持优化 JPEG 与高压缩 WebP）
-    std::string ensure_thumbnail(const std::string& id, int width, bool blur = false, bool webp = false);
-    std::string ensure_background(const std::string& bg_id, int width, bool webp = false);
+    std::string ensure_thumbnail(const std::string& id, int width, bool blur = false, bool webp = false, bool* timed_out = nullptr);
+    std::string ensure_background(const std::string& bg_id, int width, bool webp = false, bool* timed_out = nullptr);
     std::filesystem::path pending_upload_path(const std::string& name) const;
 
     // 卡片 JSON 序列化（调用方持 shared/unique lock）
-    json image_to_card_locked(const ImageItem& it, const UserAccount* user) const;
+    json image_to_card_locked(const ImageItem& it, const UserAccount* user,
+                              bool bypass_locks = true,
+                              const std::unordered_set<std::string>& unlocked_folders = {}) const;
     bool image_is_untagged_locked(const ImageItem& im) const;
     int image_likes_locked(const std::string& image_id) const;
     bool user_liked_locked(const UserAccount* user, const std::string& image_id) const;
@@ -356,12 +381,20 @@ public:
     // 查询引擎
     json query_images(const QueryParams& qp, const std::string& user_id);
     std::vector<std::string> matching_image_ids_locked(const QueryParams& qp) const;
-    json list_tags(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, const std::string& q_filter, bool include_extra = false, size_t max_items = 0);
-    json list_tags_locked(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, const std::string& q_filter, bool include_extra = false, size_t max_items = 0) const;
+    json list_tags(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, const std::string& q_filter, bool include_extra = false, size_t max_items = 0, bool bypass_locks = false, const std::unordered_set<std::string>& unlocked_folders = {});
+    json list_tags_locked(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, const std::string& q_filter, bool include_extra = false, size_t max_items = 0, bool bypass_locks = false, const std::unordered_set<std::string>& unlocked_folders = {}) const;
     json list_tags_for_query(const QueryParams& qp, const std::string& user_id,
                              const std::string& q_filter, size_t max_items = 400) const;
-    json list_folders(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed);
+    json list_folders(bool include_hidden, bool unrestricted, const std::unordered_set<std::string>& allowed, bool bypass_locks = false, const std::unordered_set<std::string>& unlocked_folders = {});
     bool is_series_folder_locked(const std::string& folder) const;
+    bool is_site_locked() const;
+    bool is_site_locked_locked() const;
+    const FolderLock* find_folder_lock_locked(std::string_view folder) const;
+    FolderLock* find_folder_lock_locked(std::string_view folder);
+    const FolderLock* matching_folder_lock_locked(std::string_view folder) const;
+    bool is_folder_locked_locked(std::string_view folder) const;
+    bool is_folder_allowed_for_viewer_locked(std::string_view folder, bool bypass, const std::unordered_set<std::string>& unlocked_folders) const;
+    bool image_allowed_by_folder_locks_locked(const ImageItem& im, bool bypass, const std::unordered_set<std::string>& unlocked_folders) const;
     std::optional<ImageItem> find_image(const std::string& id);
     std::pair<bool, std::string> add_extra_tag(const std::string& raw_name);
     int delete_tag(const std::string& raw_name);
@@ -381,6 +414,7 @@ public:
     bool tag_vocab_corrupt() const { return tag_vocab_corrupt_; }
     bool tag_batches_corrupt() const { return tag_batches_corrupt_; }
     bool autotag_queue_corrupt() const { return autotag_queue_corrupt_; }
+    const std::vector<uint8_t>& data_key() const { return data_key_; }
 
     // 邀请码（每日自动轮换）
     json ensure_invite_code();
@@ -423,6 +457,7 @@ public:
     std::vector<std::string> exclude_folders_;
     std::vector<std::string> no_tag_folders_{"待分类", "Pixiv", "新增上传"};
     std::vector<std::string> series_folders_;
+    std::vector<FolderLock> folder_locks_;
     int max_depth_ = 6;
 
     std::vector<UploadSubmission> uploads_;
@@ -451,10 +486,11 @@ private:
     void rebuild_like_index_locked();
     void apply_image_aliases_locked();
     const std::string& canonical_image_id_locked(const std::string& id) const;
-    std::string render_thumbnail(const std::filesystem::path& source, const std::filesystem::path& target, int width, bool blur = false, bool webp = false);
+    std::string render_thumbnail(const std::filesystem::path& source, const std::filesystem::path& target, int width, bool blur = false, bool webp = false, bool* timed_out = nullptr);
 
     Paths paths_;
     mutable std::shared_mutex mtx_;
+    bool admin_file_loaded_ = false;
     bool tag_vocab_corrupt_ = false;
     bool tag_batches_corrupt_ = false;
     bool autotag_queue_corrupt_ = false;
@@ -475,6 +511,7 @@ private:
     bool canonical_ids_ = true;
     std::unordered_map<std::string, std::string> image_id_aliases_;
     std::unordered_map<std::string, std::string> source_path_aliases_;
+    std::vector<uint8_t> data_key_;
 };
 
 } // namespace sakura::core

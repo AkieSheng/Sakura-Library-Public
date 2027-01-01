@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sakura::img {
@@ -60,5 +61,10 @@ StorageOptimizeResult optimize_storage_image(const std::string& src_path,
 // 判断扩展名是否为支持的图片格式
 bool is_supported_image_ext(const std::string& path);
 std::string mime_for_ext(const std::string& path);
+
+// 对外下发时无损剥离敏感元数据（JPEG APP1/APP13/COM，PNG tEXt/iTXt/zTXt/eXIf）；绝不改动磁盘原图。
+// preserve_jpeg_orientation 为 2..8 时保留仅含 0x0112 的极简 36 字节 EXIF 段以免旋转图颠倒。
+std::vector<uint8_t> strip_image_metadata_bytes(const std::vector<uint8_t>& in, std::string_view mime,
+                                                int preserve_jpeg_orientation = 1);
 
 } // namespace sakura::img

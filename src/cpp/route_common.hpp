@@ -25,14 +25,32 @@ inline json parse_json_body(const http::Request& req) {
 
 inline std::string sanitize_filename(const std::string& raw) {
     std::string out;
-    for (char c : raw) {
-        if (c == '/' || c == '\\' || c == '\0' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+    out.reserve(std::min<size_t>(raw.size(), 180));
+    for (unsigned char c : raw) {
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
             out.push_back('_');
         } else {
-            out.push_back(c);
+            out.push_back(static_cast<char>(c));
         }
     }
-    while (!out.empty() && out.front() == '.') out.erase(out.begin());
+    while (!out.empty() && (out.front() == '.' || out.front() == ' ')) out.erase(out.begin());
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (out.size() > 180) {
+        std::string ext;
+        const auto dot = out.rfind('.');
+        if (dot != std::string::npos && dot > 0 && out.size() - dot <= 12) {
+            ext = out.substr(dot);
+            out.resize(dot);
+        }
+        size_t max_stem = ext.size() < 180 ? (180 - ext.size()) : 160;
+        if (out.size() > max_stem) {
+            size_t cut = max_stem;
+            while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+            out.resize(cut);
+        }
+        out += ext;
+    }
     return out.empty() ? ("upload_" + crypto::random_hex(4) + ".jpg") : out;
 }
 
@@ -143,6 +161,10 @@ inline std::string user_signing_key(const std::string& session_key) {
     return crypto::sha256_hex("user-session|" + session_key);
 }
 
+inline std::string effective_user_signing_key(const core::AdminAccount& admin) {
+    return !admin.user_session_key.empty() ? admin.user_session_key : user_signing_key(admin.session_key);
+}
+
 inline std::string resolved_client_ip(const http::Request& req) {
     if (!sakura::util::is_loopback_ip(req.remote_ip)) return req.remote_ip;
     auto cf_ip = req.header("cf-connecting-ip");
@@ -194,8 +216,22 @@ inline std::string string_field(const json& obj, const char* key) {
     return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string{};
 }
 
+// 约束：遵循 Rule of Five（禁用拷贝、移动时清空源路径），防止搬移或入容器时源析构提前删除暂存文件。
 struct TemporaryFile {
     std::filesystem::path path;
+    TemporaryFile() = default;
+    explicit TemporaryFile(std::filesystem::path p) : path(std::move(p)) {}
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+    TemporaryFile(TemporaryFile&& other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+    TemporaryFile& operator=(TemporaryFile&& other) noexcept {
+        if (this != &other) {
+            sakura::util::remove_quiet(path);
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
     ~TemporaryFile() { sakura::util::remove_quiet(path); }
 };
 
@@ -203,6 +239,7 @@ inline core::QueryParams parse_admin_filter(const core::json& filter) {
     core::QueryParams qp;
     qp.include_hidden = true;
     qp.unrestricted_rating = true;
+    qp.bypass_folder_locks = true;
     if (!filter.is_object()) return qp;
 
     const auto read_string = [&](const char* key) -> std::string {

@@ -54,7 +54,7 @@ Tags clean_tags(const json& raw) {
 }
 
 bool user_can_see(core::Store& store, const core::ImageItem* image, const core::UserAccount& user) {
-    if (!image || !image->visible) return false;
+    if (!image || !image->visible || store.is_folder_locked_locked(image->folder)) return false;
     std::unordered_set<std::string> ratings;
     for (const auto& tag : core::normalize_rating_selection(user.rating_tags, !user.has_rating_scope, user.rating_unlocked)) {
         ratings.insert(core::to_lower_ascii(tag));
@@ -113,6 +113,7 @@ std::optional<std::string> upload_folder(std::string folder) {
 bool preview(core::Store& store, const http::Request& req, http::Response& resp,
              const std::string& prefix, const core::UserAccount* user) {
     constexpr std::string_view suffix = "/preview";
+    if (req.path.size() <= prefix.size() + suffix.size()) return fail_json(resp, 404, "图片不存在");
     const auto length = req.path.size() - prefix.size() - suffix.size();
     const auto id = req.path.substr(prefix.size(), length);
     const auto it = std::ranges::find(store.uploads_, id, &core::UploadSubmission::id);
@@ -231,6 +232,7 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
             if (!user || user->banned) return fail_json(resp, 401, "请先登录");
             if (store.scan_running_) return fail_json(resp, 409, "图库索引更新中，请稍后重试");
             if (!can_review(*user, "upload")) return fail_json(resp, 403, "没有图片审核权限");
+            if (store.is_folder_locked_locked(*folder)) return fail_json(resp, 403, "加密目录仅限站长直接管理");
             auto folder_tags = store.folder_tags_for_locked(*folder);
             if (contains_gated_rating(store, tags) || contains_gated_rating(store, folder_tags)) {
                 return fail_json(resp, 400, "分级标签只能由站长调整");
@@ -366,6 +368,7 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
     if (approve) {
         const auto folder = upload_folder(string_field(body, "folder"));
         if (!folder) return fail_json(resp, 400, "文件夹名不合法");
+        if (store.is_folder_locked_locked(*folder)) return fail_json(resp, 403, "加密目录仅限站长直接管理");
         const auto tags = requested_tags.is_null() ? clean_tags(json(item->tags)) : clean_tags(requested_tags);
         if (tags.empty() || tags.size() > 10) return fail_json(resp, 400, "标签数量须为 1 到 10");
         if (staged.empty()) return fail_json(resp, 404, "待审文件不存在");

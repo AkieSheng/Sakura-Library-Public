@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <csetjmp>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1019,6 +1020,83 @@ StorageOptimizeResult optimize_storage_image(const std::string& src_path,
     res.applied = true;
     res.final_path = utf8_path(target_p);
     return res;
+}
+
+std::vector<uint8_t> strip_image_metadata_bytes(const std::vector<uint8_t>& in, std::string_view mime,
+                                                int preserve_jpeg_orientation) {
+    if (in.empty()) return in;
+    if (mime == "image/jpeg" && in.size() >= 4 && in[0] == 0xFF && in[1] == 0xD8) {
+        std::vector<uint8_t> out;
+        out.reserve(in.size() + 36);
+        out.push_back(0xFF);
+        out.push_back(0xD8);
+        if (preserve_jpeg_orientation >= 2 && preserve_jpeg_orientation <= 8) {
+            const uint8_t orient_app1[36] = {
+                0xFF, 0xE1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0x00, 0x00,
+                'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+                0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+                static_cast<uint8_t>(preserve_jpeg_orientation), 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+            };
+            out.insert(out.end(), orient_app1, orient_app1 + sizeof(orient_app1));
+        }
+        size_t pos = 2;
+        while (pos < in.size()) {
+            if (in[pos] != 0xFF) return in;
+            size_t marker_start = pos;
+            while (pos < in.size() && in[pos] == 0xFF) ++pos;
+            if (pos >= in.size()) return in;
+            const uint8_t marker = in[pos++];
+            // SOS 或 EOI：剩余熵编码图像数据原样拷贝
+            if (marker == 0xDA || marker == 0xD9) {
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(marker_start), in.end());
+                return out;
+            }
+            if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(marker_start),
+                           in.begin() + static_cast<std::ptrdiff_t>(pos));
+                continue;
+            }
+            if (pos + 2 > in.size()) return in;
+            const size_t seg_len = (static_cast<size_t>(in[pos]) << 8) | in[pos + 1];
+            if (seg_len < 2 || pos + seg_len > in.size()) return in;
+            // 仅丢弃 APP1 (EXIF/XMP)、APP13 (IPTC) 与 COM 注释，保留 APP0/APP2 ICC 及全部像素表
+            if (marker != 0xE1 && marker != 0xED && marker != 0xFE) {
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(marker_start),
+                           in.begin() + static_cast<std::ptrdiff_t>(pos + seg_len));
+            }
+            pos += seg_len;
+        }
+        return out;
+    }
+    if (mime == "image/png" && in.size() >= 8 &&
+        std::memcmp(in.data(), "\x89PNG\r\n\x1a\n", 8) == 0) {
+        std::vector<uint8_t> out;
+        out.reserve(in.size());
+        out.insert(out.end(), in.begin(), in.begin() + 8);
+        size_t pos = 8;
+        while (pos + 12 <= in.size()) {
+            const size_t len = (static_cast<size_t>(in[pos]) << 24) |
+                               (static_cast<size_t>(in[pos + 1]) << 16) |
+                               (static_cast<size_t>(in[pos + 2]) << 8) |
+                               static_cast<size_t>(in[pos + 3]);
+            if (len > in.size() - pos - 12) return in;
+            const char* type = reinterpret_cast<const char*>(in.data() + pos + 4);
+            const bool drop = (std::memcmp(type, "tEXt", 4) == 0 ||
+                               std::memcmp(type, "iTXt", 4) == 0 ||
+                               std::memcmp(type, "zTXt", 4) == 0 ||
+                               std::memcmp(type, "eXIf", 4) == 0);
+            const size_t chunk_total = 12 + len;
+            if (!drop) {
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(pos),
+                           in.begin() + static_cast<std::ptrdiff_t>(pos + chunk_total));
+            }
+            pos += chunk_total;
+            if (std::memcmp(type, "IEND", 4) == 0) return out;
+        }
+        return in;
+    }
+    return in;
 }
 
 } // namespace sakura::img

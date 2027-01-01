@@ -593,27 +593,43 @@
     </div>
 
     <div class="settings-grid">
-      <div class="card glass hub-section-card">
+      <div class="card glass hub-section-card settings-card-lang">
         <div class="settings-card-head">
           <span class="settings-card-icon" data-icon="globe"></span>
           <div>
             <h3 data-i18n="settingsPage.languageTitle">界面语言</h3>
+            <p class="muted" data-i18n="settingsPage.languageDesc">即时切换全站显示语言</p>
           </div>
         </div>
-        <div class="segmented-row" role="group" aria-label="界面语言" data-i18n-aria-label="settingsPage.languageTitle">
-          <button class="seg-btn is-active" id="setLangZh" type="button" data-set-lang="zh-CN" data-i18n="settingsPage.languageZh">简体中文</button>
-          <button class="seg-btn" id="setLangEn" type="button" data-set-lang="en-US" data-i18n="settingsPage.languageEn">English</button>
+        <div class="settings-lang-options" role="group" aria-label="界面语言" data-i18n-aria-label="settingsPage.languageTitle">
+          <button class="settings-lang-btn is-active" id="setLangZh" type="button" data-set-lang="zh-CN" aria-pressed="true">
+            <span class="settings-lang-badge" aria-hidden="true">中</span>
+            <span class="settings-lang-copy">
+              <strong data-i18n="settingsPage.languageZh">简体中文</strong>
+              <small>zh-CN</small>
+            </span>
+            <span class="settings-lang-check" aria-hidden="true"></span>
+          </button>
+          <button class="settings-lang-btn" id="setLangEn" type="button" data-set-lang="en-US" aria-pressed="false">
+            <span class="settings-lang-badge" aria-hidden="true">EN</span>
+            <span class="settings-lang-copy">
+              <strong data-i18n="settingsPage.languageEn">English</strong>
+              <small>en-US</small>
+            </span>
+            <span class="settings-lang-check" aria-hidden="true"></span>
+          </button>
         </div>
       </div>
 
-      <div class="card glass hub-section-card">
+      <div class="card glass hub-section-card settings-card-theme">
         <div class="settings-card-head">
           <span class="settings-card-icon" data-icon="palette"></span>
           <div>
             <h3 data-i18n="settingsPage.themeTitle">外观</h3>
+            <p class="muted" data-i18n="settingsPage.themeDesc">切换明暗模式与主题配色</p>
           </div>
         </div>
-        <div class="segmented-row" role="group" aria-label="明暗模式" data-i18n-aria-label="settingsPage.colorMode">
+        <div class="segmented-row settings-mode-row" role="group" aria-label="明暗模式" data-i18n-aria-label="settingsPage.colorMode">
           <button class="seg-btn" id="setThemeLight" type="button" data-set-theme="light" data-i18n="settingsPage.modeLight">浅色模式</button>
           <button class="seg-btn" id="setThemeDark" type="button" data-set-theme="dark" data-i18n="settingsPage.modeDark">深色模式</button>
         </div>
@@ -635,6 +651,20 @@
             <span data-i18n="settingsPage.seedSage">抹茶青</span>
           </button>
         </div>
+      </div>
+    </div>
+
+    <div class="card glass hub-section-card" id="settingsPrivacyCard">
+      <div class="settings-card-head">
+        <span class="settings-card-icon" data-icon="lock"></span>
+        <div>
+          <h3 data-i18n="settingsPage.privacyTitle">本地隐私与痕迹</h3>
+          <p class="muted" data-i18n="settingsPage.privacyDesc">控制浏览历史与筛选条件是否写入当前浏览器本地存储。</p>
+        </div>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="setIncognitoBrowse"> <span data-i18n="settingsPage.incognitoLabel">内存无痕浏览（不保存浏览历史与筛选）</span></label>
+        <button class="btn btn-sm" id="btnClearLocalTraces" type="button" data-i18n="settingsPage.clearLocalTraces">清除本地浏览痕迹</button>
       </div>
     </div>
 
@@ -724,7 +754,7 @@
         <span class="settings-card-icon" data-icon="info"></span>
         <div>
           <h3 data-i18n="settingsPage.siteInfoTitle">站点信息与帮助</h3>
-          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.5</p>
+          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.6</p>
         </div>
       </div>
       <div class="row-actions settings-info-actions">
@@ -1055,10 +1085,23 @@
             <label><span data-i18n="admin.siteName">站点名</span> <input type="text" id="setSiteName"></label>
             <label><span data-i18n="admin.siteNameEn">英文副标题</span> <input type="text" id="setSiteNameEn"></label>
             <label><span data-i18n="admin.siteTagline">首页标语</span> <input type="text" id="setTagline"></label>
-            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.5" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
+            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.6" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
             <label><span data-i18n="admin.sitePageSize">桌面每页图片数</span> <input type="number" id="setPageSize" min="12" max="200"></label>
           </div>
           <label class="check"><input type="checkbox" id="setHeroEnabled"> <span data-i18n="admin.siteHeroEnabled">首页显示随机主图</span></label>
+          <div class="form-grid site-access-grid">
+            <label><span data-i18n="admin.siteAccessMode">整站访问模式</span>
+              <select id="setSiteAccessMode">
+                <option value="off" data-i18n="admin.siteAccessOff">公开访问（关闭门禁）</option>
+                <option value="password" data-i18n="admin.siteAccessPasswordMode">口令进站（全站加密）</option>
+              </select>
+            </label>
+            <label><span data-i18n="admin.siteAccessPassword">整站访问口令</span> <input type="password" id="setSiteAccessPassword" maxlength="128" placeholder="留空则保留原口令" data-i18n-placeholder="admin.siteAccessPasswordPlaceholder" autocomplete="new-password"></label>
+            <label><span data-i18n="admin.siteAccessHint">口令提示语（可选）</span> <input type="text" id="setSiteAccessHint" maxlength="120" placeholder="未解锁时展示在门禁页" data-i18n-placeholder="admin.siteAccessHintPlaceholder" autocomplete="off"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="setHideFromSearch"> <span data-i18n="admin.hideFromSearch">屏蔽搜索引擎索引（robots.txt + X-Robots-Tag）</span></label>
+          <label class="check"><input type="checkbox" id="setEncryptRestrictedMedia"> <span data-i18n="admin.encryptRestrictedMedia">受限媒体载荷加密（AES-256-GCM + 浏览器内存解密）</span></label>
+          <label class="check"><input type="checkbox" id="setStripRestrictedMetadata"> <span data-i18n="admin.stripRestrictedMetadata">对外下发受限原图时剥离敏感元数据（不改动磁盘原图）</span></label>
           <div class="row">
             <button class="btn btn-primary" id="btnSaveSite" data-i18n="admin.siteSave">保存站点设置</button>
             <button class="btn" id="btnAdminRating" type="button" data-i18n="admin.ratingOpen">站长显示范围</button>
@@ -1649,6 +1692,69 @@
     </p>
     <p class="auth-hint is-hidden" id="siteInfoGateHint"></p>
     <div class="row-actions"><button class="btn btn-primary" id="siteInfoDone" type="button" data-i18n="common.gotIt">知道了</button></div>
+  </div>
+</div>
+
+<!-- 整站访问口令门禁层（仅在开启整站口令且未解锁时显示） -->
+<div class="site-lock-overlay is-hidden" id="siteLockOverlay" role="dialog" aria-modal="true" aria-labelledby="siteLockTitle">
+  <div class="site-lock-card glass">
+    <div class="site-lock-icon" aria-hidden="true"><span data-icon="lock"></span></div>
+    <h1 class="site-lock-title" id="siteLockTitle">桜色図書館</h1>
+    <p class="muted site-lock-tagline" id="siteLockTagline"></p>
+    <p class="site-lock-hint is-hidden" id="siteLockHint"></p>
+    <form class="login-form" id="siteLockForm">
+      <div class="field">
+        <input type="password" name="password" id="siteLockInput" autocomplete="current-password" placeholder="请输入访问口令" data-i18n-placeholder="siteLock.placeholder" aria-label="访问口令" data-i18n-aria-label="siteLock.placeholder">
+      </div>
+      <button class="btn btn-primary" type="submit" id="siteLockSubmit" data-i18n="siteLock.submit">解锁进入</button>
+      <p class="form-error" id="siteLockError" role="alert"></p>
+    </form>
+    <button class="link site-lock-admin-link" type="button" id="siteLockAdminLink" data-i18n="siteLock.adminLogin">站长登录</button>
+  </div>
+</div>
+
+<!-- 加密目录解锁弹窗 -->
+<div class="auth-modal is-hidden" id="folderUnlockModal" role="dialog" aria-modal="true" aria-labelledby="folderUnlockTitle">
+  <div class="auth-backdrop" id="folderUnlockBackdrop"></div>
+  <div class="auth-card m3-dialog-card glass">
+    <button class="icon-btn auth-close" id="folderUnlockClose" type="button" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+    <h2 class="auth-title" id="folderUnlockTitle" data-i18n="folderLock.title">解锁加密目录</h2>
+    <p class="muted is-hidden" id="folderUnlockHint"></p>
+    <form class="login-form" id="folderUnlockForm">
+      <div class="field">
+        <input type="password" name="password" id="folderUnlockInput" autocomplete="current-password" placeholder="请输入目录访问密码" data-i18n-placeholder="folderLock.placeholder" aria-label="目录访问密码" data-i18n-aria-label="folderLock.placeholder">
+      </div>
+      <p class="form-error" id="folderUnlockError" role="alert"></p>
+      <div class="row-actions">
+        <button class="btn btn-ghost" type="button" id="folderUnlockCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" type="submit" id="folderUnlockSubmit" data-i18n="folderLock.submit">解锁</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 管理端目录加密配置弹窗 -->
+<div class="auth-modal is-hidden" id="folderLockAdminModal" role="dialog" aria-modal="true" aria-labelledby="folderLockAdminTitle">
+  <div class="auth-backdrop" id="folderLockAdminBackdrop"></div>
+  <div class="auth-card m3-dialog-card glass">
+    <button class="icon-btn auth-close" id="folderLockAdminClose" type="button" aria-label="关闭" data-i18n-aria-label="common.close">✕</button>
+    <h2 class="auth-title" id="folderLockAdminTitle" data-i18n="admin.folderLockModalTitle">配置目录加密</h2>
+    <form class="login-form" id="folderLockAdminForm">
+      <div class="field">
+        <label for="folderLockAdminPassword" data-i18n="admin.folderLockPasswordLabel">目录访问密码</label>
+        <input type="password" name="password" id="folderLockAdminPassword" autocomplete="new-password" placeholder="至少 4 位字符" data-i18n-placeholder="admin.folderLockPasswordPlaceholder">
+      </div>
+      <div class="field">
+        <label for="folderLockAdminHint" data-i18n="admin.siteAccessHint">口令提示语（可选）</label>
+        <input type="text" id="folderLockAdminHint" maxlength="120" placeholder="未解锁时展示在弹窗中" data-i18n-placeholder="admin.folderLockHintPlaceholder">
+      </div>
+      <p class="form-error" id="folderLockAdminError" role="alert"></p>
+      <div class="row-actions">
+        <button class="btn btn-danger is-hidden" type="button" id="folderLockAdminRemove" data-i18n="admin.folderLockRemove">取消加密</button>
+        <button class="btn btn-ghost" type="button" id="folderLockAdminCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" type="submit" id="folderLockAdminSubmit" data-i18n="common.save">保存</button>
+      </div>
+    </form>
   </div>
 </div>
 

@@ -12,6 +12,22 @@
   let siteSession = 0;
   let reconcileBusy = false;
   let duplicateCleanup = false;
+  let reviewRulesLoaded = false;
+  const SETTINGS_GUARD_KEYS = ['siteName', 'siteNameEn', 'tagline', 'version', 'announcement', 'contact', 'guide'];
+
+  function setSettingsReady(ready) {
+    const disabled = !ready;
+    for (const id of ['btnSaveSite', 'btnSavePublicInfo', 'btnSaveGuide']) {
+      const btn = $(id);
+      if (btn) btn.disabled = disabled;
+    }
+  }
+
+  function setReviewRulesReady(ready) {
+    reviewRulesLoaded = !!ready;
+    const btn = $('btnSaveReviewRules');
+    if (btn) btn.disabled = !reviewRulesLoaded;
+  }
 
   // ---- 背景 ----
 
@@ -89,9 +105,15 @@
   }
 
   async function saveSettings(patch) {
+    if (!state.settingsLoaded && patch && SETTINGS_GUARD_KEYS.some((k) => Object.prototype.hasOwnProperty.call(patch, k))) {
+      toast(t('siteInfo.settingsLoadFailed'), 'err');
+      return null;
+    }
     try {
       const res = await API.saveSettings(patch);
       state.settings = await API.settings();
+      state.settingsLoaded = true;
+      setSettingsReady(true);
       renderBackgrounds(state.settings);
       if (window.App) await App.loadSettings();
       toast(t('admin.saved'), 'ok');
@@ -196,11 +218,21 @@
         max: rules.maxLength,
       });
     } catch (err) {
+      setReviewRulesReady(false);
       if (err?.status !== 401) console.warn('[admin-site] review rules refresh failed:', err);
+      return;
     }
+    setReviewRulesReady(true);
   }
 
   function fillSiteForm(settings) {
+    if (!settings || typeof settings !== 'object') {
+      state.settingsLoaded = false;
+      setSettingsReady(false);
+      return;
+    }
+    state.settingsLoaded = true;
+    setSettingsReady(true);
     $('setSiteName').value = settings.siteName || '';
     $('setSiteNameEn').value = settings.siteNameEn || '';
     $('setTagline').value = settings.tagline || '';
@@ -216,6 +248,17 @@
     }
     $('setPageSize').value = settings.pageSize || 48;
     $('setHeroEnabled').checked = !!settings.heroEnabled;
+    if ($('setSiteAccessMode')) $('setSiteAccessMode').value = settings.siteAccessMode === 'password' ? 'password' : 'off';
+    if ($('setSiteAccessPassword')) {
+      $('setSiteAccessPassword').value = '';
+      $('setSiteAccessPassword').placeholder = settings.siteAccessConfigured
+        ? t('admin.siteAccessPasswordPlaceholder', {}, '留空则保留原口令')
+        : t('admin.siteAccessPasswordPlaceholderFirst', {}, '首次开启请设置至少 4 位口令');
+    }
+    if ($('setSiteAccessHint')) $('setSiteAccessHint').value = settings.siteAccessHint || '';
+    if ($('setHideFromSearch')) $('setHideFromSearch').checked = settings.hideFromSearch !== false;
+    if ($('setEncryptRestrictedMedia')) $('setEncryptRestrictedMedia').checked = !!settings.encryptRestrictedMedia;
+    if ($('setStripRestrictedMetadata')) $('setStripRestrictedMetadata').checked = settings.stripRestrictedMetadata !== false;
     $('bgBlur').value = settings.backgroundBlur;
     $('bgDim').value = settings.backgroundDim;
     $('bgBlurOut').textContent = settings.backgroundBlur;
@@ -249,6 +292,10 @@
     });
 
     $('btnSaveReviewRules').addEventListener('click', async () => {
+      if (!reviewRulesLoaded) {
+        toast(t('siteInfo.settingsLoadFailed'), 'err');
+        return;
+      }
       // 与「使用说明」同一套判据：框里等于出厂文本就存空串（回到跟着出厂文本走），
       // 否则存站长改过的那一份。出厂文本是上一次 refreshReviewRules 读回来的当前生效值。
       const tag = $('setTagRules').value.replace(/\r\n/g, '\n').trim();
@@ -263,14 +310,22 @@
       await refreshReviewRules();
     });
     $('btnSaveSite').addEventListener('click', async () => {
-      await saveSettings({
+      const patch = {
         siteName: $('setSiteName').value,
         siteNameEn: $('setSiteNameEn').value,
         tagline: $('setTagline').value,
         version: $('setVersion').value,
         pageSize: +$('setPageSize').value || 48,
         heroEnabled: $('setHeroEnabled').checked,
-      });
+      };
+      if ($('setSiteAccessMode')) patch.siteAccessMode = $('setSiteAccessMode').value === 'password' ? 'password' : 'off';
+      if ($('setSiteAccessPassword') && $('setSiteAccessPassword').value) patch.siteAccessPassword = $('setSiteAccessPassword').value;
+      if ($('setSiteAccessHint')) patch.siteAccessHint = $('setSiteAccessHint').value;
+      if ($('setHideFromSearch')) patch.hideFromSearch = $('setHideFromSearch').checked;
+      if ($('setEncryptRestrictedMedia')) patch.encryptRestrictedMedia = $('setEncryptRestrictedMedia').checked;
+      if ($('setStripRestrictedMetadata')) patch.stripRestrictedMetadata = $('setStripRestrictedMetadata').checked;
+      const saved = await saveSettings(patch);
+      if (saved && $('setSiteAccessPassword')) $('setSiteAccessPassword').value = '';
     });
 
     $('btnCleanEmpty').addEventListener('click', async () => {
@@ -1136,11 +1191,15 @@
       const bg = $('bgPreview');
       if (bg) bg.style.backgroundImage = '';
       state.settings = null;
+      state.settingsLoaded = false;
       state.inviteCodeText = '';
+      setSettingsReady(false);
+      setReviewRulesReady(false);
     },
 
     loadBackgrounds,
     fillSiteForm,
+    setSettingsReady,
     refreshReviewRules,
     loadIndexOptions,
     startScanWatch,
