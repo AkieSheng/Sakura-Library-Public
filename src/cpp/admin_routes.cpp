@@ -218,16 +218,58 @@ std::optional<std::string> normalize_target_folder(std::string folder) {
     return first + "/" + second;
 }
 
+static std::string resolve_existing_folder_locked(const Store& store, const std::string& folder) {
+    if (folder.empty()) return folder;
+    std::vector<std::string> segments;
+    auto slash = folder.find('/');
+    if (slash == std::string::npos) {
+        segments.push_back(folder);
+    } else {
+        segments.push_back(folder.substr(0, slash));
+        segments.push_back(folder.substr(slash + 1));
+    }
+    fs::path cur = store.paths().source_root;
+    bool keep_descending = true;
+    for (auto& seg : segments) {
+        if (!keep_descending) break;
+        std::error_code ec;
+        const fs::path exact = cur / path_from_utf8(seg);
+        const auto st = fs::symlink_status(exact, ec);
+        if (!ec && fs::is_directory(st) && !fs::is_symlink(st)) {
+            cur = exact;
+            continue;
+        }
+        const std::string wanted = core::to_lower_ascii(seg);
+        bool matched = false;
+        ec.clear();
+        for (const auto& entry : fs::directory_iterator(cur, ec)) {
+            std::error_code est_ec;
+            const auto est = entry.symlink_status(est_ec);
+            if (est_ec || !fs::is_directory(est) || fs::is_symlink(est)) continue;
+            const std::string name = utf8_path(entry.path().filename());
+            if (core::to_lower_ascii(name) == wanted) {
+                seg = name;
+                cur = entry.path();
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) keep_descending = false;
+    }
+    return segments.size() == 1 ? segments[0] : (segments[0] + "/" + segments[1]);
+}
+
 bool move_image_locked(Store& store, ImageItem& item, const std::string& target_folder,
                        const std::vector<std::string>& extra_tags, json& log_out, std::string& error_out) {
+    const std::string resolved_folder = resolve_existing_folder_locked(store, target_folder);
     error_out.clear();
-    log_out = {{"id", item.id}, {"from", item.path}, {"fromFolder", item.folder}, {"toFolder", target_folder},
+    log_out = {{"id", item.id}, {"from", item.path}, {"fromFolder", item.folder}, {"toFolder", resolved_folder},
                {"tagsBefore", item.tags}, {"atUtc", core::now_utc_iso()}, {"error", nullptr}};
     try {
         const auto& root = store.paths().source_root;
         const auto source = safe_under(root, item.path);
         if (!fs::is_regular_file(source)) throw std::runtime_error("源文件不存在");
-        const auto dir = safe_under(root, target_folder);
+        const auto dir = safe_under(root, resolved_folder);
         fs::create_directories(dir);
         const auto target = source.parent_path() == dir ? source : available(dir / source.filename());
         if (source != target) move_without_overwrite(source, target);
@@ -318,7 +360,10 @@ std::optional<ImageItem> commit_prepared_upload_locked(
             skipped = true;
             return store.images_[duplicate->second];
         }
-        auto dir = safe_under(store.paths().source_root, prepared.folder);
+        const std::string resolved_folder = prepared.folder.empty()
+            ? prepared.folder
+            : resolve_existing_folder_locked(store, prepared.folder);
+        auto dir = safe_under(store.paths().source_root, resolved_folder);
         fs::create_directories(dir);
         auto target = dir / path_from_utf8(prepared.name);
         if (!overwrite) target = available(target);
@@ -587,6 +632,7 @@ bool move_images(Store& store, Response& resp, const json& body) {
     if (ids.empty() && !use_filter) return fail(resp, 400, "未选择任何图片");
     auto folder = normalize_target_folder(string_field(body, "targetFolder"));
     if (!folder || folder->empty()) return fail(resp, 400, "目标文件夹名不合法");
+    *folder = resolve_existing_folder_locked(store, *folder);
     if (use_filter) {
         ids = store.matching_image_ids_locked(parse_admin_filter(body["filter"]));
         if (ids.empty()) return reply_json(resp, {{"ok", true}, {"moved", 0}, {"failed", 0},
