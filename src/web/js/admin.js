@@ -41,27 +41,34 @@
 
   const TAG_HISTORY_KEY = 'sakura.admin.recent-tags';
   let adminImagesRequest = 0;
+  let sessionEpoch = 0;
 
   // ---- 登录 ----
 
   async function trySession(notifyIfLost = false) {
     const wasLogged = state.logged;
+    const epoch = ++sessionEpoch;
     let session = null;
     try {
       session = await API.session();
     } catch (err) {
+      if (epoch !== sessionEpoch) return false;
       toast(err?.message || t('api.requestFailedStatus', { status: err?.status || 0 }), 'err');
       return false;
     }
+    if (epoch !== sessionEpoch) return false;
     if (session) {
       state.logged = true;
       $('adminLock').classList.add('is-hidden');
       $('adminPanel').classList.remove('is-hidden');
       await loadOverview();
+      if (epoch !== sessionEpoch || !state.logged) return false;
       await refreshTagCatalog();
+      if (epoch !== sessionEpoch || !state.logged) return false;
       await loadAdminImages();
+      if (epoch !== sessionEpoch || !state.logged) return false;
       await Admin._site.refreshReviewRules();
-      return true;
+      return epoch === sessionEpoch && state.logged;
     }
     // /api/admin/session 的 401 是“会话探测结果”，不是自动等价于“会话刚刚丢失”。
     // 首次打开页面时游客/普通用户本来就没有管理员会话，不能弹失效提示。
@@ -158,8 +165,11 @@
       const el = $(id);
       if (el) el.classList.add('is-hidden');
     }
-    // 「添加图片」弹层也一起关掉：它是能真的写盘的表单，退出登录后不该还留在屏幕上
+    // 「添加图片」与「目录锁管理」弹层一起关掉，退出登录后不留可写表单或口令残留
     closeUploadModal();
+    closeFolderLockAdminModal();
+    if ($('folderLockAdminPassword')) $('folderLockAdminPassword').value = '';
+    if ($('folderLockAdminHint')) $('folderLockAdminHint').value = '';
     Admin._site.clear();
 
     // 内存副本也要清：面板再次显示之前，任何渲染路径都不该还能拿到上一段会话的数据
@@ -191,19 +201,29 @@
   }
 
   /**
-   * 管理会话失效之后的收尾：退回登录界面。
-   * 留着面板的后果是使用者对着一个点不动的界面，每次操作只得到「请先登录」——
-   * 看上去像「没登录也能看到管理界面」，实际是界面在撒谎。
+   * 统一收尾管理会话：停掉所有后台轮询，清空 DOM 与内存副本，切回登录锁屏。
+   * 退出登录、改密、会话失效及身份降级（user:changed 且非管理员）共用此入口。
    */
-  function dropToLogin(reason) {
+  function teardownAdminSession() {
+    ++sessionEpoch;
     state.logged = false;
     Admin._site.stopScanWatch();
     Admin._site.stopSyncPolling();
+    if (Admin._autotag && Admin._autotag.stopPoll) Admin._autotag.stopPoll();
     clearAdminView();
     const panel = $('adminPanel');
     const lock = $('adminLock');
     if (panel) panel.classList.add('is-hidden');
     if (lock) lock.classList.remove('is-hidden');
+  }
+
+  /**
+   * 管理会话失效之后的收尾：退回登录界面。
+   * 留着面板的后果是使用者对着一个点不动的界面，每次操作只得到「请先登录」——
+   * 看上去像「没登录也能看到管理界面」，实际是界面在撒谎。
+   */
+  function dropToLogin(reason) {
+    teardownAdminSession();
     const err = $('loginError');
     if (err) err.textContent = reason;
     toast(reason, 'err');
@@ -218,18 +238,24 @@
       btn.disabled = true;
       btn.textContent = t('admin.loggingIn');
       try {
+        const epoch = ++sessionEpoch;
         await API.login($('loginUser').value.trim(), $('loginPass').value);
+        if (epoch !== sessionEpoch) return;
         await syncIdentity();
+        if (epoch !== sessionEpoch) return;
         $('loginPass').value = '';
         state.logged = true;
         $('adminLock').classList.add('is-hidden');
         $('adminPanel').classList.remove('is-hidden');
         toast(t('admin.loginSuccess'), 'ok');
         await loadOverview();
+        if (epoch !== sessionEpoch || !state.logged) return;
         await refreshTagCatalog();
+        if (epoch !== sessionEpoch || !state.logged) return;
         await loadAdminImages();
+        if (epoch !== sessionEpoch || !state.logged) return;
         await Admin._site.refreshReviewRules();
-        Admin._site.startScanWatch();
+        if (epoch === sessionEpoch && state.logged) Admin._site.startScanWatch();
       } catch (ex) {
         err.textContent = ex.message || t('admin.loginFailed');
       } finally {
@@ -239,12 +265,9 @@
     });
 
     $('btnLogout').addEventListener('click', async () => {
-      Admin._site.stopSyncPolling();
+      teardownAdminSession();
       await API.logout();
-      state.logged = false;
       await syncIdentity();
-      Admin._site.stopScanWatch();
-      clearAdminView();
       await trySession();
       toast(t('admin.loggedOut'));
     });
@@ -252,7 +275,12 @@
 
   // ---- 常用标签 ----
 
+  function isIncognito() {
+    try { return localStorage.getItem('sakura_incognito') === '1'; } catch (_) { return false; }
+  }
+
   function recentTags() {
+    if (isIncognito()) return [];
     try {
       const raw = JSON.parse(localStorage.getItem(TAG_HISTORY_KEY) || '[]');
       return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string' && x.trim()).slice(0, 20) : [];
@@ -260,7 +288,7 @@
   }
 
   function rememberTags(tags) {
-    if (!tags || !tags.length) return;
+    if (!tags || !tags.length || isIncognito()) return;
     const next = recentTags();
     for (const tag of tags) {
       const clean = String(tag || '').trim();
@@ -890,10 +918,7 @@
       updateSelectionUI();
     };
 
-    el.addEventListener('click', toggleSelect);
-    el.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleSelect(event); }
-    });
+    UI.bindActivate(el, toggleSelect);
     el.addEventListener('dblclick', (event) => {
       event.preventDefault();
       Lightbox.open(item, state.items, index);
@@ -1185,11 +1210,13 @@
     if ($('adminUploadTags')) $('adminUploadTags').value = uploadState.tags;
     renderUploadSummary();
     modal.classList.remove('is-hidden');
+    UI.syncModalScroll();
     setTimeout(() => { $('uploadInput')?.focus(); }, 60);
   }
 
   function closeUploadModal() {
     $('adminUploadModal')?.classList.add('is-hidden');
+    UI.syncModalScroll();
   }
 
   /** 弹层里那一行"将要发生什么"：文件数、体积、目标文件夹、会加上的标签。 */
@@ -1288,10 +1315,7 @@
 
     $('btnDelete').addEventListener('click', async () => {
       if (state.filterAll && !state.selected.size) {
-        const message = I18n.locale === 'en-US'
-          ? 'Bulk deletion is unavailable for all filtered results. Select images page by page or use folder actions.'
-          : '全选筛选不支持直接批量删除，请改为逐页选择或使用按目录处理';
-        toast(message, 'err');
+        toast(t('admin.deleteFilterAllBlocked'), 'err');
         return;
       }
       const ids = [...state.selected];
@@ -1514,6 +1538,7 @@
       bindBatchUploadAndDelete();
       bindTrash();
       Admin._site.bind(async () => {
+        teardownAdminSession();
         await API.logout();
         await syncIdentity();
         await trySession();
@@ -1521,6 +1546,12 @@
       Admin._review.bind();
       if (Admin._autotag) Admin._autotag.bind();
       bindTagQuick();
+
+      document.addEventListener('user:changed', (e) => {
+        if (state.logged && !e.detail?.isAdmin) {
+          teardownAdminSession();
+        }
+      });
 
       // 会话失效有两条发现路径：任何管理请求拿到 401（api.js 广播），或使用者切回这个标签页。
       // 后者不能省：会话表在内存里，站点重启后就没了，而面板可能一直开着。
@@ -1573,9 +1604,13 @@
         const ok = await trySession();
         if (!ok) return;
       }
+      const epoch = sessionEpoch;
       await loadOverview();
+      if (epoch !== sessionEpoch || !state.logged) return;
       await loadAdminImages();
+      if (epoch !== sessionEpoch || !state.logged) return;
       await Admin._review.load();
+      if (epoch !== sessionEpoch || !state.logged) return;
       if (Admin._autotag) Admin._autotag.refreshBadge();
       Admin._site.startScanWatch();
     },

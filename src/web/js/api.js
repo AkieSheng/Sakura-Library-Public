@@ -3,13 +3,17 @@
   'use strict';
 
   const t = (key, params) => (window.I18n ? window.I18n.t(key, params) : key);
-  let csrf = sessionStorage.getItem('csrf') || '';
+  const safeSessionGet = (k) => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
+  const safeSessionSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* ignore */ } };
+  const safeSessionRemove = (k) => { try { sessionStorage.removeItem(k); } catch (_) { /* ignore */ } };
+
+  let csrf = safeSessionGet('csrf') || '';
   let authenticated = false;
 
   function setCsrf(token) {
     csrf = token || '';
-    if (csrf) sessionStorage.setItem('csrf', csrf);
-    else sessionStorage.removeItem('csrf');
+    if (csrf) safeSessionSet('csrf', csrf);
+    else safeSessionRemove('csrf');
   }
 
   function looksLikeHtml(text, contentType) {
@@ -41,16 +45,16 @@
 
   function triggerChallengeReload() {
     const now = Date.now();
-    const lastReload = Number(sessionStorage.getItem('sakura_cf_reload_at') || '0');
-    const winStart = Number(sessionStorage.getItem('sakura_cf_reload_win') || '0');
-    let count = Number(sessionStorage.getItem('sakura_cf_reload_cnt') || '0');
+    const lastReload = Number(safeSessionGet('sakura_cf_reload_at') || '0');
+    const winStart = Number(safeSessionGet('sakura_cf_reload_win') || '0');
+    let count = Number(safeSessionGet('sakura_cf_reload_cnt') || '0');
     if (now - winStart > 60000) {
       count = 0;
-      sessionStorage.setItem('sakura_cf_reload_win', String(now));
+      safeSessionSet('sakura_cf_reload_win', String(now));
     }
     if (now - lastReload > 10000 && count < 2) {
-      sessionStorage.setItem('sakura_cf_reload_at', String(now));
-      sessionStorage.setItem('sakura_cf_reload_cnt', String(count + 1));
+      safeSessionSet('sakura_cf_reload_at', String(now));
+      safeSessionSet('sakura_cf_reload_cnt', String(count + 1));
       if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
     }
   }
@@ -304,7 +308,9 @@
 
     // ---- 年龄分级显示范围（四个开关；默认档不可关闭）----
     rating: () => request('/api/user/rating'),
-    saveRating: (tags) => request('/api/user/rating', { method: 'POST', body: { tags } }),
+    saveRating: (tags) => request('/api/user/rating', {
+      method: 'POST', headers: { 'X-Review-Action': '1' }, body: { tags },
+    }),
     /** 站长自己那一份显示范围（存在 admin.json 上）。管理会话不是普通账号，用户侧那条路对他 401。 */
     adminRating: () => request('/api/admin/rating'),
     saveAdminRating: (tags) => request('/api/admin/rating', { method: 'POST', body: { tags } }),
@@ -315,7 +321,9 @@
 
     // ---- 用户投稿：标签建议与上传，都要管理员审核后才生效 ----
     suggestTags: (imageId, tags, note) =>
-      request('/api/user/tag-suggestion', { method: 'POST', body: { imageId, tags, note } }),
+      request('/api/user/tag-suggestion', {
+        method: 'POST', headers: { 'X-Review-Action': '1' }, body: { imageId, tags, note },
+      }),
     suggestDeletion: (imageId, reason) =>
       request('/api/user/delete-suggestion', { method: 'POST', headers: { 'X-Review-Action': '1' }, body: { imageId, reason } }),
 
@@ -325,7 +333,9 @@
       form.append('file', file, file.name);
       form.append('tags', tags.join(','));
       // 不设 Content-Type：multipart 的 boundary 必须由浏览器自己生成
-      return request('/api/user/upload', { method: 'POST', body: form });
+      return request('/api/user/upload', {
+        method: 'POST', headers: { 'X-Review-Action': '1' }, body: form,
+      });
     },
 
     /** 直接上传入库（拿到 upload 审核权并确认规范之后才允许）：多一个目标文件夹。 */
@@ -621,7 +631,17 @@
     if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
   };
 
+  const sweepDeferredRevokes = () => {
+    for (let i = deferredRevokes.length - 1; i >= 0; i -= 1) {
+      if (!isUrlMounted(deferredRevokes[i])) {
+        const [u] = deferredRevokes.splice(i, 1);
+        revokeUrlSafe(u);
+      }
+    }
+  };
+
   const touchBlob = (cacheKey, url) => {
+    sweepDeferredRevokes();
     if (blobCache.has(cacheKey)) blobCache.delete(cacheKey);
     blobCache.set(cacheKey, url);
     while (blobCache.size > MAX_BLOB_CACHE) {
@@ -753,6 +773,9 @@
       for (const u of blobCache.values()) revokeUrlSafe(u);
       blobCache.clear();
       while (deferredRevokes.length) revokeUrlSafe(deferredRevokes.pop());
+      if (document && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('sakura:media-cleared'));
+      }
     },
   };
 
@@ -763,8 +786,10 @@
         isAdmin: Auth.isAdmin,
         user: Auth.user,
         ratingUnlocked: Auth.ratingUnlocked,
+        ratingTags: Auth.ratingTags,
       } : {});
-      const key = `${!!d.authenticated}|${!!d.isAdmin}|${d.user?.id || ''}|${!!d.ratingUnlocked}`;
+      const rTags = Array.isArray(d.ratingTags) ? d.ratingTags.slice().sort().join(',') : '';
+      const key = `${!!d.authenticated}|${!!d.isAdmin}|${d.user?.id || ''}|${!!d.ratingUnlocked}|${rTags}`;
       if (lastViewerKey && lastViewerKey !== key) window.SakuraMedia.clear();
       lastViewerKey = key;
     });

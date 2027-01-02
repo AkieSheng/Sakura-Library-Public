@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <tuple>
 
 namespace sakura::api {
 namespace {
@@ -60,6 +61,22 @@ bool user_can_see(core::Store& store, const core::ImageItem* image, const core::
         ratings.insert(core::to_lower_ascii(tag));
     }
     return core::image_allowed_by_rating(*image, false, ratings);
+}
+
+bool reviewer_can_see_upload(const core::Store& store, const core::UploadSubmission& item, const core::UserAccount& user) {
+    // 凡原始标签（含规范化与蕴含展开）包含 R18/Coser 的待审稿件仅限站长审核，防止非站长无锁预览或剥离分级标签。
+    if (contains_gated_rating(store, item.tags)) return false;
+    const auto selected = core::normalize_rating_selection(user.rating_tags, !user.has_rating_scope, user.rating_unlocked);
+    std::unordered_set<std::string> allowed;
+    for (const auto& tag : selected) allowed.insert(core::to_lower_ascii(tag));
+    const auto is_ai = [&](const std::string& tag) {
+        return core::to_lower_ascii(tag) == "ai" ||
+               core::to_lower_ascii(store.canonicalize_tag_locked(tag)) == "ai";
+    };
+    const auto expanded = store.expand_implies_locked(item.tags);
+    const bool has_ai = std::ranges::any_of(item.tags, is_ai) || std::ranges::any_of(expanded, is_ai);
+    if (has_ai) return allowed.contains("ai");
+    return allowed.contains("all_ages");
 }
 
 template<class Record>
@@ -117,7 +134,8 @@ bool preview(core::Store& store, const http::Request& req, http::Response& resp,
     const auto length = req.path.size() - prefix.size() - suffix.size();
     const auto id = req.path.substr(prefix.size(), length);
     const auto it = std::ranges::find(store.uploads_, id, &core::UploadSubmission::id);
-    if (it == store.uploads_.end() || (user && (it->status != "pending" || it->user_id == user->id))) {
+    if (it == store.uploads_.end() ||
+        (user && (it->status != "pending" || it->user_id == user->id || !reviewer_can_see_upload(store, *it, *user)))) {
         return fail_json(resp, 404, "图片不存在");
     }
     const auto file = store.pending_upload_path(it->temp_file);
@@ -182,6 +200,7 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
         if (can_review(*user, "upload")) {
             for (auto it = store.uploads_.rbegin(); it != store.uploads_.rend(); ++it) {
                 if (it->status != "pending" || it->user_id == user_id) continue;
+                if (!reviewer_can_see_upload(store, *it, *user)) continue;
                 uploads.push_back({{"id", it->id}, {"fileName", it->file_name}, {"tags", it->tags},
                     {"createdUtc", it->created_utc}, {"username", it->username}, {"previewUrl", preview_prefix + it->id + "/preview"}});
             }
@@ -223,6 +242,7 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
         out.close();
         if (!out) return fail_json(resp, 400, "暂存图片失败");
 
+        auto prepared = prepare_staged_upload(staged.path, *folder, file->filename);
         bool duplicate = false;
         std::string error;
         std::optional<core::ImageItem> image;
@@ -237,7 +257,7 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
             if (contains_gated_rating(store, tags) || contains_gated_rating(store, folder_tags)) {
                 return fail_json(resp, 400, "分级标签只能由站长调整");
             }
-            image = import_image_locked(store, staged.path, *folder, file->filename, tags, false, duplicate, error);
+            image = commit_prepared_upload_locked(store, prepared, tags, false, duplicate, error);
             if (image && duplicate) {
                 if (!user_can_see(store, &*image, *user)) return fail_json(resp, 409, "图片已存在或无权修改");
                 if (store.tag_batches_corrupt()) return fail_json(resp, 500, "标签批次记录已损坏");
@@ -255,8 +275,11 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
     if (rules) {
         user->rules_ack_hash = store.review_rules_hash_locked();
         user->rules_ack_utc = core::now_utc_iso();
-        store.save_users_locked();
-        return reply_json(resp, {{"ok", true}, {"acknowledgedUtc", user->rules_ack_utc}});
+        const auto ack_utc = user->rules_ack_utc;
+        auto users_snap = store.snapshot_users_locked();
+        lock.unlock();
+        store.flush_users_snapshot(users_snap);
+        return reply_json(resp, {{"ok", true}, {"acknowledgedUtc", ack_utc}});
     }
     if (permission) {
         const auto body = parse_json_body(req);
@@ -286,8 +309,11 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
         item->kinds = kinds;
         item->reason = reason;
         item->created_utc = core::now_utc_iso();
-        store.save_reviews_locked();
-        return reply_json(resp, {{"ok", true}, {"application", application_json(*item)}});
+        auto app_dto = application_json(*item);
+        auto reviews_snap = store.snapshot_reviews_locked();
+        lock.unlock();
+        store.flush_reviews_snapshot(reviews_snap);
+        return reply_json(resp, {{"ok", true}, {"application", std::move(app_dto)}});
     }
     if (store.scan_running_) return fail_json(resp, 409, "图库索引更新中，请稍后重试");
 
@@ -357,12 +383,16 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
             item->tags = tags;
         }
         decide(*item, approve, user->username, reason);
-        store.save_reviews_locked();
+        auto reviews_snap = store.snapshot_reviews_locked();
+        lock.unlock();
+        store.flush_reviews_snapshot(reviews_snap);
         return reply_json(resp, {{"ok", true}});
     }
 
     auto* item = pending(store.uploads_, id, user_id);
     if (!item) return fail_json(resp, 404, "待审图片不存在");
+    if (contains_gated_rating(store, item->tags)) return fail_json(resp, 403, "分级投稿仅限站长审核");
+    if (!reviewer_can_see_upload(store, *item, *user)) return fail_json(resp, 404, "待审图片不存在");
     const auto staged = store.pending_upload_path(item->temp_file);
     json result = {{"ok", true}};
     if (approve) {
@@ -376,9 +406,28 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
         if (contains_gated_rating(store, tags) || contains_gated_rating(store, folder_tags)) {
             return fail_json(resp, 400, "分级标签只能由站长调整");
         }
+        const auto file_name = item->file_name;
+        const auto upload_id = item->id;
+        // 锁外完成重压缩与哈希探测，避免大图审批阻塞全站读写。
+        lock.unlock();
+        auto prepared = prepare_staged_upload(staged, *folder, file_name);
+        lock.lock();
+        auto* u2 = store.find_user_locked(user_id);
+        if (!u2 || u2->banned) return fail_json(resp, 401, "请先登录");
+        if (store.scan_running_) return fail_json(resp, 409, "图库索引更新中，请稍后重试");
+        if (!can_review(*u2, kind)) return fail_json(resp, 403, "没有对应审核权限");
+        item = pending(store.uploads_, upload_id, user_id);
+        if (!item) return fail_json(resp, 404, "待审图片不存在");
+        if (store.is_folder_locked_locked(*folder)) return fail_json(resp, 403, "加密目录仅限站长直接管理");
+        if (contains_gated_rating(store, store.folder_tags_for_locked(*folder))) {
+            return fail_json(resp, 400, "分级标签只能由站长调整");
+        }
+        if (contains_gated_rating(store, item->tags)) return fail_json(resp, 403, "分级投稿仅限站长审核");
+        if (!reviewer_can_see_upload(store, *item, *u2)) return fail_json(resp, 404, "待审图片不存在");
+        user = u2;
         bool duplicate = false;
         std::string error;
-        const auto image = import_image_locked(store, staged, *folder, item->file_name, tags, false, duplicate, error);
+        const auto image = commit_prepared_upload_locked(store, prepared, tags, false, duplicate, error);
         if (!image) return fail_json(resp, 400, error);
         if (duplicate) {
             if (!user_can_see(store, &*image, *user)) return fail_json(resp, 409, "图片已存在或无权修改");
@@ -390,7 +439,9 @@ bool review_user(core::Store& store, const http::Request& req, http::Response& r
         result.update(json{{"imageId", image->id}, {"folder", *folder}});
     }
     decide(*item, approve, user->username, reason);
-    store.save_reviews_locked();
+    auto reviews_snap = store.snapshot_reviews_locked();
+    lock.unlock();
+    store.flush_reviews_snapshot(reviews_snap);
     sakura::util::remove_quiet(staged);
     return reply_json(resp, result);
 }
@@ -470,8 +521,27 @@ bool review_admin(core::Store& store, const http::Request& req, http::Response& 
     if (approve && (uploads || suggestions) && store.tag_batches_corrupt()) {
         return fail_json(resp, 500, "标签批次记录已损坏");
     }
+    // 站长批量通过上传时先在写锁外准备图像，再统一短持写锁提交并单次落盘 library.json。
+    std::unordered_map<std::string, PreparedUpload> prepared_admin_uploads;
+    if (uploads && approve) {
+        std::vector<std::tuple<std::string, fs::path, std::string>> to_prepare;
+        for (const auto& request : items) {
+            auto* item = pending(store.uploads_, string_field(request, "id"));
+            if (!item) continue;
+            const auto staged = store.pending_upload_path(item->temp_file);
+            if (!staged.empty()) to_prepare.emplace_back(item->id, staged, item->file_name);
+        }
+        lock.unlock();
+        for (const auto& [uid, staged, fname] : to_prepare) {
+            prepared_admin_uploads.emplace(uid, prepare_staged_upload(staged, *folder, fname));
+        }
+        lock.lock();
+        if (store.scan_running_) return fail_json(resp, 409, "图库索引更新中，请稍后重试");
+        if (store.tag_batches_corrupt()) return fail_json(resp, 500, "标签批次记录已损坏");
+    }
     auto done = json::array(), errors = json::array();
     bool review_changed = false;
+    bool library_dirty = false;
     core::TagWrite suggestion_write;
     std::unordered_map<core::ImageItem*, SuggestionTagEdit> suggestion_edits;
     std::vector<fs::path> staged_cleanup;
@@ -487,14 +557,24 @@ bool review_admin(core::Store& store, const http::Request& req, http::Response& 
                 const auto tags = raw.is_null() ? clean_tags(json(item->tags)) : clean_tags(raw);
                 bool duplicate = false;
                 std::string error = "待审文件已不存在";
-                const auto image = staged.empty() ? std::nullopt
-                    : import_image_locked(store, staged, *folder, item->file_name, tags, false, duplicate, error);
+                auto pit = prepared_admin_uploads.find(item->id);
+                const auto image = (staged.empty() || pit == prepared_admin_uploads.end()) ? std::nullopt
+                    : commit_prepared_upload_locked(store, pit->second, tags, false, duplicate, error, true);
                 if (!image) {
                     row["error"] = error;
                     errors.push_back(row);
                     continue;
                 }
-                if (duplicate) apply_duplicate_tags_locked(store, *image, tags);
+                if (duplicate) {
+                    if (library_dirty) {
+                        ++store.revision_;
+                        store.save_library_locked();
+                        library_dirty = false;
+                    }
+                    apply_duplicate_tags_locked(store, *image, tags);
+                } else {
+                    library_dirty = true;
+                }
                 item->image_id = image->id;
                 item->target_folder = *folder;
                 row.update(json{{"imageId", image->id}, {"tags", tags}, {"folder", *folder}});
@@ -583,6 +663,10 @@ bool review_admin(core::Store& store, const http::Request& req, http::Response& 
             }
             done.push_back(id);
         }
+    }
+    if (library_dirty) {
+        ++store.revision_;
+        store.save_library_locked();
     }
     commit_review_tags_locked(store, std::move(suggestion_write), "review");
     if (review_changed) store.save_reviews_locked();

@@ -49,16 +49,16 @@
   })();
 
   /**
-   * 引导数据是否仍然对得上当前身份。
-   *
-   * 服务端是按**这个请求带的 Cookie**算的那一档，所以页面加载之后只要身份没变，boot 里的
-   * 主图与推荐条就是对的，不必为了「换档」再各取一次接口。身份真的变了（登录/退出）才重取。
+   * 生成当前访问者的身份指纹：涵盖登录态、管理员态、用户 ID、分级解锁状态及已选分级标签。
+   * 仅当指纹实际变化时才作废首页候选池与历史并重拉，避免误用静态首屏 boot 快照导致残留。
    */
-  function bootMatchesViewer() {
-    if (!homeBoot || !homeBoot.viewer) return false;
-    return homeBoot.viewer.canBrowse === !!(window.Auth && Auth.canBrowse)
-      && homeBoot.viewer.isAdmin === !!(window.Auth && Auth.isAdmin);
+  function viewerKey() {
+    const a = window.Auth;
+    if (!a) return '';
+    const tags = Array.isArray(a.ratingTags) ? a.ratingTags.slice().sort().join(',') : '';
+    return `${!!a.authenticated}|${!!a.isAdmin}|${a.user?.id || ''}|${!!a.ratingUnlocked}|${tags}`;
   }
+  let lastHeroViewerKey = '';
 
   /** 推荐条的日期键与随机种子：有引导数据就以它为准，接口那条路才需要自己按本地日期算。 */
   function stripDayKey() { return (homeBoot && homeBoot.day) || new Date().toDateString(); }
@@ -91,11 +91,11 @@
     $('sidebar')?.classList.remove('is-open');
     $('sidebarBackdrop')?.classList.add('is-hidden');
     document.body.classList.remove('sidebar-open');
-    UI.syncModalScroll();
     $('navDrawer')?.classList.add('is-open');
     $('navDrawerBackdrop')?.classList.remove('is-hidden');
     $('navDrawerToggle')?.setAttribute('aria-expanded', 'true');
     document.body.classList.add('nav-drawer-open');
+    UI.syncModalScroll();
   }
 
   function closeNavDrawer() {
@@ -245,10 +245,12 @@
       if (window.Gallery && Gallery.clearFilters) Gallery.clearFilters();
       else if ($('searchInput')) $('searchInput').value = '';
       if (window.UserHub && UserHub.onTracesCleared) UserHub.onTracesCleared();
+      revokeHeroBlob({ clearSrc: true });
       if (window.SakuraMedia && SakuraMedia.clear) SakuraMedia.clear();
       UI.toast(t('settingsPage.clearLocalTracesDone'), 'ok');
     });
 
+    document.addEventListener('sakura:media-cleared', () => revokeHeroBlob({ clearSrc: true }));
     document.addEventListener('user:changed', syncDrawerAccount);
     window.addEventListener('i18n:changed', () => {
       syncSettingsControls();
@@ -271,6 +273,8 @@
 
   let userNavigated = false;
   let adminScriptsLoading = null;
+  let adminInitialized = false;
+  let adminInitPromise = null;
   const ADMIN_SCRIPTS = [
     '/js/admin.js',
     '/js/admin-site.js',
@@ -281,6 +285,16 @@
   let deferredLoginReload = false;
   let deferredLoggedIn = false;
   let lockedSiteSettings = null;
+
+  function runAdminInitOnce() {
+    if (adminInitialized) return Promise.resolve();
+    if (adminInitPromise) return adminInitPromise;
+    if (!window.Admin || !Admin.init) return Promise.resolve();
+    adminInitPromise = Promise.resolve(Admin.init())
+      .then(() => { adminInitialized = true; })
+      .finally(() => { adminInitPromise = null; });
+    return adminInitPromise;
+  }
 
   function loadScriptOnce(src) {
     return new Promise((resolve, reject) => {
@@ -297,12 +311,12 @@
   }
 
   function ensureAdminLoaded() {
-    if (window.Admin) return Promise.resolve();
+    if (adminInitialized) return Promise.resolve();
     if (adminScriptsLoading) return adminScriptsLoading;
     adminScriptsLoading = ADMIN_SCRIPTS.reduce((chain, src) => chain.then(() => loadScriptOnce(src)), Promise.resolve())
       .then(async () => {
         if (window.Auth && Auth.refreshSession) await Auth.refreshSession();
-        if (window.Admin && Admin.init) await Admin.init();
+        await runAdminInitOnce();
       })
       .finally(() => { adminScriptsLoading = null; });
     return adminScriptsLoading;
@@ -394,6 +408,10 @@
 
   function showView(name, opts = {}) {
     if (!VIEWS.includes(name)) name = 'hero';
+    if (homeBoot?.siteLocked && lockedSiteSettings?.siteLocked && name !== 'admin') {
+      showSiteLockScreen(lockedSiteSettings);
+      return;
+    }
     if (!opts.fromInit) userNavigated = true;
     app.view = name;
     $('sidebar')?.classList.remove('is-open');
@@ -466,11 +484,15 @@
     // 若该脚本因故未执行，再兜一次底。
     const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
     const fromUrl = (location.search.match(/[?&]theme=(light|dark)/) || [])[1];
-    const theme = document.documentElement.dataset.theme || fromUrl || localStorage.getItem('theme')
+    let savedTheme = null;
+    try { savedTheme = localStorage.getItem('theme'); } catch (_) {}
+    const theme = document.documentElement.dataset.theme || fromUrl || savedTheme
       || (systemTheme.matches ? 'dark' : 'light');
     applyTheme(theme, { persist: false });
     systemTheme.addEventListener?.('change', (e) => {
-      if (!new URLSearchParams(location.search).has('theme') && !localStorage.getItem('theme')) {
+      let curSaved = null;
+      try { curSaved = localStorage.getItem('theme'); } catch (_) {}
+      if (!new URLSearchParams(location.search).has('theme') && !curSaved) {
         applyTheme(e.matches ? 'dark' : 'light', { persist: false });
       }
     });
@@ -488,7 +510,7 @@
    *
    * 改这里时同步根 `README.md` 顶部那一行 —— 那是同一件事面向使用者的表述。
    */
-  const APP_VERSION = 'v1.6';
+  const APP_VERSION = 'v1.7.0';
 
   function renderVersion() {
     const version = (app.settings && app.settings.version) || APP_VERSION;
@@ -689,10 +711,15 @@
   }
 
   let heroBlobUrl = '';
-  function revokeHeroBlob() {
+  function revokeHeroBlob({ clearSrc = false } = {}) {
     if (heroBlobUrl) {
-      URL.revokeObjectURL(heroBlobUrl);
+      const deadUrl = heroBlobUrl;
       heroBlobUrl = '';
+      if (clearSrc) {
+        const img = $('heroFrame')?.querySelector('img');
+        if (img && img.getAttribute('src') === deadUrl) img.removeAttribute('src');
+      }
+      URL.revokeObjectURL(deadUrl);
     }
   }
 
@@ -785,21 +812,31 @@
       }
       if (!alive()) return false;
       const nextBlob = URL.createObjectURL(blob);
+      heroLoad.renderSeq = (heroLoad.renderSeq || 0) + 1;
       const ok = await new Promise((resolve) => {
-        img.onload = () => {
-          img.classList.remove('is-preview');
+        const target = $('heroFrame')?.querySelector('img') || img;
+        target.onload = () => {
+          if (!alive()) {
+            if (heroBlobUrl === nextBlob) revokeHeroBlob();
+            else URL.revokeObjectURL(nextBlob);
+            hideHeroProgress();
+            resolve(false);
+            return;
+          }
+          target.classList.remove('is-preview');
           hideHeroProgress();
           resolve(true);
         };
-        img.onerror = () => {
-          URL.revokeObjectURL(nextBlob);
+        target.onerror = () => {
+          if (heroBlobUrl === nextBlob) revokeHeroBlob();
+          else URL.revokeObjectURL(nextBlob);
           hideHeroProgress();
           resolve(false);
         };
         revokeHeroBlob();
         heroBlobUrl = nextBlob;
-        img.src = nextBlob;
-        img.alt = item.name;
+        target.src = nextBlob;
+        target.alt = item.name;
       });
       if (!ok && alive()) UI.toast(t('hero.originalLoadFailed'), 'err');
       return ok;
@@ -1106,15 +1143,15 @@
     img.loading = 'eager';
     img.fetchPriority = 'high';
     const sharpW = heroSharpWidth();
+    heroLoad.renderSeq = (heroLoad.renderSeq || 0) + 1;
+    const renderSeq = heroLoad.renderSeq;
     if (window.SakuraMedia && SakuraMedia.shouldDecrypt(item)) {
-      heroLoad.renderSeq = (heroLoad.renderSeq || 0) + 1;
-      const renderSeq = heroLoad.renderSeq;
       let sharpReady = false;
       SakuraMedia.resolveUrl(item, 160).then((u) => {
-        if (!sharpReady && heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id && img.isConnected) img.src = u;
+        if (!sharpReady && !app.heroOriginal && heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id && img.isConnected) img.src = u;
       }).catch(() => {});
       SakuraMedia.resolveUrl(item, sharpW).then((u) => {
-        if (heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id && img.isConnected) {
+        if (!app.heroOriginal && heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id && img.isConnected) {
           sharpReady = true;
           img.src = u;
           img.classList.remove('is-preview');
@@ -1127,7 +1164,7 @@
       const sharp = new Image();
       sharp.fetchPriority = 'high';
       sharp.onload = () => {
-        if (app.hero && app.hero.id === item.id) {
+        if (!app.heroOriginal && heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id) {
           // 直接替换节点复用已解码响应，避免受限图（no-store）二次请求消耗双倍配额。
           sharp.alt = img.alt;
           sharp.decoding = 'async';
@@ -1140,7 +1177,7 @@
         }
       };
       sharp.onerror = () => {
-        if (app.hero && app.hero.id === item.id) img.classList.remove('is-preview');
+        if (!app.heroOriginal && heroLoad.renderSeq === renderSeq && app.hero && app.hero.id === item.id) img.classList.remove('is-preview');
       };
       sharp.src = API.imageUrl(item, sharpW);
     }
@@ -1551,13 +1588,26 @@
       renderStripAfterHero();
 
       if (window.Auth && Auth.ready) await Auth.ready;
-      if (window.SiteInfo) SiteInfo.init();
-
-      document.addEventListener('user:changed', () => {
-        if (bootMatchesViewer()) return;
+      lastHeroViewerKey = viewerKey();
+      if (homeBoot?.viewer && window.Auth &&
+        (homeBoot.viewer.canBrowse !== !!Auth.canBrowse || homeBoot.viewer.isAdmin !== !!Auth.isAdmin)) {
         app.heroPool = [];
         app.heroHistory = [];
         app.heroHistoryIdx = -1;
+        revokeHeroBlob({ clearSrc: true });
+        if (app.hero) nextRandom(false);
+        renderStrip(true);
+      }
+      if (window.SiteInfo) SiteInfo.init();
+
+      document.addEventListener('user:changed', () => {
+        const nextKey = viewerKey();
+        if (lastHeroViewerKey && nextKey === lastHeroViewerKey) return;
+        lastHeroViewerKey = nextKey;
+        app.heroPool = [];
+        app.heroHistory = [];
+        app.heroHistoryIdx = -1;
+        revokeHeroBlob();
         if (app.hero) nextRandom(false);
         renderStrip(true);
       });
@@ -1572,7 +1622,7 @@
       });
 
       await loadSettings();
-      if (window.Admin) Admin.init().catch(() => {});
+      if (window.Admin) runAdminInitOnce().catch(() => {});
       else bindDeferredAdminLogin(false);
 
       let lastUnhandledAt = 0;
@@ -1596,6 +1646,9 @@
 
   window.App = App;
   window.addEventListener('DOMContentLoaded', () => App.init());
+  window.addEventListener('pagehide', (event) => {
+    if (!event || !event.persisted) revokeHeroBlob();
+  });
 
   // 不再在 pagehide 时主动清除 cf_clearance：浏览器刷新/重载时异步 keepalive 请求会与
   // 新页面的 Cloudflare 验证发生竞态，把刚签发的新 cf_clearance 删掉导致无限反复验证。

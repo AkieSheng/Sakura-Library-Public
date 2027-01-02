@@ -76,6 +76,7 @@
 
   --font-cute:"Segoe UI Variable","Roboto Flex","Noto Sans SC","Noto Sans JP","Microsoft YaHei UI",system-ui,-apple-system,sans-serif;
   --font-ui:var(--font-cute);
+  --t-fast:.18s;
   --ease:cubic-bezier(0.2,0,0,1);
   --spring:cubic-bezier(0.34,1.45,0.64,1);
 }

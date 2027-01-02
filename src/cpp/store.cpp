@@ -243,7 +243,12 @@ static void sort_tags(std::vector<std::string>& tags) {
 }
 
 ImageTagUpdate edit_image_tags(ImageItem& image, const ImageTagEdit& edit) {
-    ImageTagUpdate update{&image, {}, edit.visible.value_or(image.visible), {image.id, {}, {}}};
+    const bool next_visible = edit.visible.value_or(image.visible);
+    ImageTagUpdate update{&image, {}, next_visible, {image.id, {}, {}, std::nullopt, std::nullopt}};
+    if (next_visible != image.visible) {
+        update.delta.visible_before = image.visible;
+        update.delta.visible_after = next_visible;
+    }
     std::unordered_set<std::string> removed, present, before;
     for (const auto& tag : edit.remove) removed.insert(to_lower_ascii(normalize_tag(tag)));
     auto add_tag = [&](const auto& raw) {
@@ -415,12 +420,16 @@ void from_json(const json& j, TagVocabEntry& entry) {
 
 static void to_json(json& j, const TagBatchItem& item) {
     j = {{"imageId", item.image_id}, {"added", item.added}, {"removed", item.removed}};
+    if (item.visible_before.has_value()) j["visibleBefore"] = *item.visible_before;
+    if (item.visible_after.has_value()) j["visibleAfter"] = *item.visible_after;
 }
 
 static void from_json(const json& j, TagBatchItem& item) {
     j.at("imageId").get_to(item.image_id);
     j.at("added").get_to(item.added);
     j.at("removed").get_to(item.removed);
+    if (auto it = j.find("visibleBefore"); it != j.end() && it->is_boolean()) item.visible_before = it->get<bool>();
+    if (auto it = j.find("visibleAfter"); it != j.end() && it->is_boolean()) item.visible_after = it->get<bool>();
 }
 
 void to_json(json& j, const TagBatchRecord& batch) {
@@ -607,8 +616,8 @@ void write_file_atomic(const fs::path& p, std::string_view data, bool owner_only
     }
 }
 
-static void write_json_atomic(const fs::path& p, const json& j) {
-    write_file_atomic(p, j.dump(2), false);
+static void write_json_atomic(const fs::path& p, const json& j, bool owner_only = false) {
+    write_file_atomic(p, j.dump(2), owner_only);
 }
 
 Store::Store(Paths paths) : paths_(std::move(paths)) {}
@@ -1248,7 +1257,7 @@ void Store::save_settings_locked() {
         j["siteAccessIterations"] = settings_.site_access_iterations;
         j["siteAccessVersion"] = settings_.site_access_version;
     }
-    write_json_atomic(paths_.data_dir / "settings.json", j);
+    write_json_atomic(paths_.data_dir / "settings.json", j, true);
 }
 
 void Store::save_admin_locked() {
@@ -1266,13 +1275,23 @@ void Store::save_admin_locked() {
     write_file_atomic(paths_.data_dir / "admin.json", j.dump(2), true);
 }
 
-void Store::save_users_locked(bool rebuild_likes) {
+UsersSnapshot Store::snapshot_users_locked(bool rebuild_likes) {
     if (data_key_.empty()) data_key_ = crypto::resolve_or_init_data_key(paths_.data_dir);
+    if (rebuild_likes) rebuild_like_index_locked();
+    ++users_version_;
+    return UsersSnapshot{users_version_, users_, data_key_};
+}
+
+// 约束：绝不在本函数内获取 mtx_，保证锁序恒为单向（mtx_ -> users_io_mtx_ 或各自独立），防止死锁。
+void Store::flush_users_snapshot(const UsersSnapshot& snapshot) {
+    if (snapshot.version == 0) return;
+    std::lock_guard<std::mutex> io_lock(users_io_mtx_);
+    if (snapshot.version <= users_flushed_version_) return;
     json arr = json::array();
     json likes = json::object();
-    for (const auto& u : users_) {
-        const std::string enc_email = crypto::encrypt_field_at_rest(data_key_, u.email);
-        const std::string enc_email_norm = crypto::encrypt_field_at_rest(data_key_, u.email_normalized);
+    for (const auto& u : snapshot.users) {
+        const std::string enc_email = crypto::encrypt_field_at_rest(snapshot.data_key, u.email);
+        const std::string enc_email_norm = crypto::encrypt_field_at_rest(snapshot.data_key, u.email_normalized);
         arr.push_back({
             {"id", u.id},
             {"username", u.username},
@@ -1300,13 +1319,26 @@ void Store::save_users_locked(bool rebuild_likes) {
         });
         likes[u.id] = u.liked_ids;
     }
-    if (rebuild_likes) rebuild_like_index_locked();
-    write_json_atomic(paths_.data_dir / "users.json", json{{"schemaVersion", 4}, {"users", arr}, {"likes", likes}});
+    write_json_atomic(paths_.data_dir / "users.json", json{{"schemaVersion", 4}, {"users", arr}, {"likes", likes}}, true);
+    users_flushed_version_ = snapshot.version;
 }
 
-void Store::save_reviews_locked() {
+void Store::save_users_locked(bool rebuild_likes) {
+    flush_users_snapshot(snapshot_users_locked(rebuild_likes));
+}
+
+ReviewsSnapshot Store::snapshot_reviews_locked() {
+    ++reviews_version_;
+    return ReviewsSnapshot{reviews_version_, uploads_, suggestions_, deletions_, permissions_};
+}
+
+// 约束：绝不在本函数内获取 mtx_，保证锁序恒为单向（mtx_ -> reviews_io_mtx_ 或各自独立），防止死锁。
+void Store::flush_reviews_snapshot(const ReviewsSnapshot& snapshot) {
+    if (snapshot.version == 0) return;
+    std::lock_guard<std::mutex> io_lock(reviews_io_mtx_);
+    if (snapshot.version <= reviews_flushed_version_) return;
     json up = json::array();
-    for (const auto& s : uploads_) {
+    for (const auto& s : snapshot.uploads) {
         up.push_back({
             {"id", s.id}, {"fileName", s.file_name}, {"storedName", s.temp_file},
             {"size", s.size}, {"width", s.width}, {"height", s.height}, {"tags", s.tags},
@@ -1316,7 +1348,7 @@ void Store::save_reviews_locked() {
         });
     }
     json sg = json::array();
-    for (const auto& s : suggestions_) {
+    for (const auto& s : snapshot.suggestions) {
         sg.push_back({
             {"id", s.id}, {"imageId", s.image_id}, {"tags", s.tags}, {"note", s.note},
             {"username", s.username}, {"userId", s.user_id}, {"createdUtc", s.created_utc},
@@ -1325,7 +1357,7 @@ void Store::save_reviews_locked() {
         });
     }
     json dl = json::array();
-    for (const auto& s : deletions_) {
+    for (const auto& s : snapshot.deletions) {
         dl.push_back({
             {"id", s.id}, {"imageId", s.image_id}, {"reason", s.reason},
             {"username", s.username}, {"userId", s.user_id}, {"createdUtc", s.created_utc},
@@ -1334,7 +1366,7 @@ void Store::save_reviews_locked() {
         });
     }
     json pm = json::array();
-    for (const auto& s : permissions_) {
+    for (const auto& s : snapshot.permissions) {
         pm.push_back({
             {"id", s.id}, {"userId", s.user_id}, {"username", s.username}, {"kinds", s.kinds},
             {"reason", s.reason}, {"createdUtc", s.created_utc}, {"status", s.status},
@@ -1343,6 +1375,11 @@ void Store::save_reviews_locked() {
     }
     write_json_atomic(paths_.data_dir / "review.json", json{{"schemaVersion", 2},
                       {"uploads", up}, {"suggestions", sg}, {"deletions", dl}, {"permissionRequests", pm}});
+    reviews_flushed_version_ = snapshot.version;
+}
+
+void Store::save_reviews_locked() {
+    flush_reviews_snapshot(snapshot_reviews_locked());
 }
 
 void Store::save_backgrounds_locked() {
@@ -1375,7 +1412,7 @@ void Store::save_index_options_locked() {
         {"seriesFolders", series_folders_},
     };
     if (!locks.empty()) doc["folderLocks"] = std::move(locks);
-    write_json_atomic(paths_.data_dir / "folders.json", doc);
+    write_json_atomic(paths_.data_dir / "folders.json", doc, true);
 }
 
 void Store::append_move_log_locked(const json& entry) {
@@ -1384,15 +1421,20 @@ void Store::append_move_log_locked(const json& entry) {
 
 void Store::append_move_logs_locked(const std::vector<json>& entries) {
     fs::path p = paths_.data_dir / "move-log.json";
-    json arr = json::array();
-    json existing;
-    if (read_json_file(p, existing, true)) {
-        if (!existing.is_array()) throw std::runtime_error("Invalid move-log.json");
-        arr = std::move(existing);
+    try {
+        json arr = json::array();
+        json existing;
+        if (read_json_file(p, existing, true)) {
+            if (!existing.is_array()) throw std::runtime_error("Invalid move-log.json");
+            arr = std::move(existing);
+        }
+        for (const auto& entry : entries) arr.push_back(entry);
+        if (arr.size() > 2000) arr.erase(arr.begin(), arr.end() - 2000);
+        write_json_atomic(p, arr);
+    } catch (const std::exception& ex) {
+        sakura::util::log_error("move-log", std::string("data/move-log.json: ") + ex.what());
+        throw;
     }
-    for (const auto& entry : entries) arr.push_back(entry);
-    if (arr.size() > 2000) arr.erase(arr.begin(), arr.end() - 2000);
-    write_json_atomic(p, arr);
 }
 
 SiteSettings Store::settings_copy() {
@@ -1669,8 +1711,20 @@ void Store::phash_scan_body(int max_distance) {
 
         auto finished_utc = now_utc_iso();
         std::unique_lock lk(mtx_);
+        // 清理感知哈希扫描期间已被删除或合并的图片 ID，防止已删条目复活。
+        json pruned = json::array();
+        for (auto& group : result) {
+            json kept = json::array();
+            for (auto& item : group["items"]) {
+                if (id_to_idx_.contains(item.value("id", ""))) kept.push_back(std::move(item));
+            }
+            if (kept.size() < 2) continue;
+            group["bestId"] = kept[0].value("id", "");
+            group["items"] = std::move(kept);
+            pruned.push_back(std::move(group));
+        }
         phash_max_dist_ = max_distance;
-        phash_groups_ = std::move(result);
+        phash_groups_ = std::move(pruned);
         phash_finished_utc_ = std::move(finished_utc);
         phash_last_error_.clear();
     } catch (const std::exception& ex) {
@@ -1787,25 +1841,60 @@ ScanResult Store::reindex_body(bool force_full, const std::string& norm_filter) 
         }
     }
     std::vector<std::pair<std::string, std::string>> files;
-    for (auto it = scan_exists ? fs::recursive_directory_iterator(scan_root) : fs::recursive_directory_iterator();
-         it != fs::recursive_directory_iterator(); ++it) {
+    std::vector<std::string> skipped_messages;
+    std::error_code walk_ec;
+    for (auto it = scan_exists ? fs::recursive_directory_iterator(scan_root, fs::directory_options::skip_permission_denied, walk_ec)
+                               : fs::recursive_directory_iterator();
+         !walk_ec && it != fs::recursive_directory_iterator(); ) {
+        std::error_code type_ec;
         const auto name = to_lower_ascii(utf8_path(it->path().filename()));
-        const auto type = it->symlink_status();
-        if (fs::is_symlink(type)) {
+        const auto type = it->symlink_status(type_ec);
+        if (type_ec) {
+            ++res.skipped_folders;
+            const auto rel = utf8_path(it->path().lexically_relative(paths_.source_root));
+            const auto msg = "skip unreadable path " + rel + ": " + type_ec.message();
+            skipped_messages.push_back(msg);
+            sakura::util::log_error("scan", msg);
             it.disable_recursion_pending();
-            continue;
-        }
-        if (fs::is_directory(type)) {
+        } else if (fs::is_symlink(type)) {
+            it.disable_recursion_pending();
+        } else if (fs::is_directory(type)) {
             if (folder_depth + it.depth() >= effective_depth || skip_folder(name)) {
                 it.disable_recursion_pending();
                 ++res.skipped_folders;
+            } else {
+                std::error_code probe_ec;
+                (void)fs::directory_iterator(it->path(), probe_ec);
+                if (probe_ec) {
+                    ++res.skipped_folders;
+                    const auto rel = utf8_path(it->path().lexically_relative(paths_.source_root));
+                    const auto msg = "skip unreadable folder " + rel + ": " + probe_ec.message();
+                    skipped_messages.push_back(msg);
+                    sakura::util::log_error("scan", msg);
+                    it.disable_recursion_pending();
+                }
             }
-            continue;
+        } else if (fs::is_regular_file(type) && !name.starts_with('.')) {
+            auto relative = utf8_path(it->path().lexically_relative(paths_.source_root));
+            if (img::is_supported_image_ext(relative)) {
+                files.emplace_back(to_lower_ascii(relative), std::move(relative));
+            }
         }
-        if (!fs::is_regular_file(type) || name.starts_with('.')) continue;
-        auto relative = utf8_path(it->path().lexically_relative(paths_.source_root));
-        if (!img::is_supported_image_ext(relative)) continue;
-        files.emplace_back(to_lower_ascii(relative), std::move(relative));
+        it.increment(walk_ec);
+        if (walk_ec) {
+            ++res.skipped_folders;
+            const auto msg = std::string("directory walk error: ") + walk_ec.message();
+            skipped_messages.push_back(msg);
+            sakura::util::log_error("scan", msg);
+            break;
+        }
+    }
+    if (!skipped_messages.empty()) {
+        std::unique_lock lk(mtx_);
+        for (const auto& msg : skipped_messages) {
+            scan_log_.push_back("[" + now_utc_iso() + "] " + msg);
+            if (scan_log_.size() > 50) scan_log_.erase(scan_log_.begin());
+        }
     }
     if (norm_filter.empty() && files.empty() && !previous.empty() && !force_full)
         throw std::runtime_error("Empty gallery scan refused. Check the mount before forcing a full scan.");
@@ -1962,7 +2051,20 @@ ScanResult Store::reindex_body(bool force_full, const std::string& norm_filter) 
         apply_image_aliases_locked();
         rebuild_like_index_locked();
     }
-    if (res.removed > 0) prune_orphan_likes_locked();
+    if (res.removed > 0) {
+        prune_orphan_likes_locked();
+        if (phash_groups_.is_array()) {
+            std::unordered_set<std::string> stale;
+            for (const auto& group : phash_groups_) {
+                if (!group.contains("items") || !group["items"].is_array()) continue;
+                for (const auto& item : group["items"]) {
+                    const auto iid = item.value("id", "");
+                    if (!iid.empty() && !id_to_idx_.contains(iid)) stale.insert(iid);
+                }
+            }
+            if (!stale.empty()) prune_phash_groups_locked(stale);
+        }
+    }
     extra_tags_ = std::move(extra_tags);
     ++revision_;
     last_index_utc_ = res.finished_utc;
@@ -2104,7 +2206,6 @@ bool image_allowed_by_rating(const ImageItem& it,
     if (is_coser && !allow_coser) return false;
     if (!is_r18) {
         if (allow_all) return true;
-        if (allow_r18) return false;
         return (is_ai && allow_ai) || (is_coser && allow_coser);
     }
     return true;
@@ -2175,10 +2276,11 @@ json Store::image_to_card_locked(const ImageItem& it, const UserAccount* user,
 
 static bool matches_folder_any(const ImageItem& im, const std::string& filter_folder) {
     if (filter_folder.empty()) return true;
+    const auto fkey = to_lower_ascii(filter_folder);
     const auto matches = [&](const std::string& folder) {
-        return folder == filter_folder ||
-               (folder.size() > filter_folder.size() && folder.starts_with(filter_folder) &&
-                folder[filter_folder.size()] == '/');
+        const auto cur = to_lower_ascii(folder);
+        return cur == fkey ||
+               (cur.size() > fkey.size() && cur.starts_with(fkey) && cur[fkey.size()] == '/');
     };
     return matches(im.folder) || std::any_of(im.extra_folders.begin(), im.extra_folders.end(), matches);
 }

@@ -513,13 +513,15 @@
         if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) show(dx < 0 ? 1 : -1);
       }, { passive: true });
 
-      const lbImg = $('lbImage');
-      if (lbImg) {
-        lbImg.addEventListener('click', (event) => {
+      const lbStage = $('lbStage');
+      if (lbStage) {
+        lbStage.addEventListener('click', (event) => {
+          const lbImg = $('lbImage');
+          if (!lbImg) return;
           event.preventDefault();
           event.stopPropagation();
           if (menuOpen) { closeMenu(); return; }
-          if (!zoomed && !isClickInsideRenderedImage(lbImg, event.clientX, event.clientY)) {
+          if (event.target === lbStage || (!zoomed && !isClickInsideRenderedImage(lbImg, event.clientX, event.clientY))) {
             Lightbox.close();
             return;
           }

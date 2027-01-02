@@ -1,6 +1,6 @@
 # 桜色図書館 · Sakura Library
 
-![Version](https://img.shields.io/badge/version-v1.6-b8326a?style=flat-square) ![Backend](https://img.shields.io/badge/backend-C%2B%2B20-00599C?style=flat-square) ![Frontend](https://img.shields.io/badge/frontend-Zero--Build%20HTML%2FCSS%2FJS-f7df1e?style=flat-square) ![Design](https://img.shields.io/badge/design-Material%20Design%203-6750a4?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f?style=flat-square) ![Live Demo](https://img.shields.io/badge/demo-akie.dpdns.org-1a73e8?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.7.0-b8326a?style=flat-square) ![Backend](https://img.shields.io/badge/backend-C%2B%2B20-00599C?style=flat-square) ![Frontend](https://img.shields.io/badge/frontend-Zero--Build%20HTML%2FCSS%2FJS-f7df1e?style=flat-square) ![Design](https://img.shields.io/badge/design-Material%20Design%203-6750a4?style=flat-square) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f?style=flat-square) ![Live Demo](https://img.shields.io/badge/demo-akie.dpdns.org-1a73e8?style=flat-square)
 
 面向个人或小团队的自托管日系插画图库。将图片文件夹放入 `source-graph/` 即可开箱获得可浏览、可检索、可收藏、支持投稿审核与内容分级控制的私人图库站点。
 

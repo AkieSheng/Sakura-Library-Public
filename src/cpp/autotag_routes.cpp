@@ -1,8 +1,10 @@
 #include "autotag_routes.hpp"
 #include "admin_routes.hpp"
+#include "paths.hpp"
 #include "route_common.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <regex>
@@ -10,6 +12,8 @@
 
 namespace sakura::api {
 namespace {
+
+namespace fs = std::filesystem;
 
 bool task_blocks_filter_enqueue(const core::AutotagTask& task, std::string_view mode, bool force_retrace = false) {
     if (force_retrace) return task.status == "queued" || task.status == "running";
@@ -590,6 +594,11 @@ bool handle_autotag_queue(core::Store& store, const http::Request& req, http::Re
             const auto task = tasks.extract(item.at("id").get<std::string>());
             if (task.empty()) continue;
             auto* entry = task.mapped();
+            // 严格校验任务状态机，阻止重复采纳/拒绝或覆盖正在执行中的任务。
+            if (apply ? (entry->status != "ready")
+                      : (entry->status == "applied" || entry->status == "rejected" || entry->status == "running")) {
+                continue;
+            }
             auto* im = store.find_image_locked(entry->image_id);
             if (im) write.checked_images.emplace_back(im, now);
             if (apply) {
@@ -630,13 +639,21 @@ bool handle_autotag_queue(core::Store& store, const http::Request& req, http::Re
         if (!vocab_entries.empty()) {
             core::upsert_tag_vocab(write.vocab.emplace(store.tag_vocab_), std::move(vocab_entries));
         }
+        struct MoveRollback {
+            core::ImageItem* im;
+            std::string path, folder;
+            std::vector<std::string> extra_folders, tags;
+        };
+        std::vector<MoveRollback> rollbacks;
         std::vector<json> move_logs;
         size_t moved_count = 0;
         for (const auto& [im, target] : moves) {
             if (im->folder == target) continue;
+            MoveRollback rb{im, im->path, im->folder, im->extra_folders, im->tags};
             json move_log;
             std::string move_err;
             if (move_image_locked(store, *im, target, {}, move_log, move_err)) {
+                rollbacks.push_back(std::move(rb));
                 ++moved_count;
             } else {
                 move_errors.push_back({{"id", im->id}, {"error", std::move(move_err)}});
@@ -668,7 +685,47 @@ bool handle_autotag_queue(core::Store& store, const http::Request& req, http::Re
             }
             write.batches.emplace(store.tag_batches_).push_back(std::move(record));
         }
-        if (!processed.empty()) store.commit_tag_write_locked(std::move(write));
+        if (!processed.empty()) {
+            try {
+                store.commit_tag_write_locked(std::move(write));
+            } catch (...) {
+                // 持久化失败时逆序迁回已移动的物理文件，仅在文件确实迁回成功时还原内存路径，防止磁盘/索引撕裂。
+                for (auto it = rollbacks.rbegin(); it != rollbacks.rend(); ++it) {
+                    const auto cur = store.paths().source_root / path_from_utf8(it->im->path);
+                    const auto orig = store.paths().source_root / path_from_utf8(it->path);
+                    bool restored_file = (cur == orig);
+                    std::error_code ec;
+                    if (!restored_file && fs::is_regular_file(cur, ec)) {
+                        fs::create_directories(orig.parent_path(), ec);
+                        fs::rename(cur, orig, ec);
+                        if (!ec) {
+                            restored_file = true;
+                        } else {
+                            // 跨文件系统或 Windows 覆盖失败时退回 copy + remove
+                            std::error_code cp_ec, rm_ec;
+                            if (!fs::exists(fs::symlink_status(orig, cp_ec))) {
+                                fs::copy_file(cur, orig, fs::copy_options::none, cp_ec);
+                                if (!cp_ec) {
+                                    fs::remove(cur, rm_ec);
+                                    if (!rm_ec) restored_file = true;
+                                    else sakura::util::remove_quiet(orig);
+                                }
+                            }
+                        }
+                    }
+                    if (restored_file) {
+                        it->im->path = std::move(it->path);
+                        it->im->folder = std::move(it->folder);
+                        it->im->extra_folders = std::move(it->extra_folders);
+                        it->im->tags = std::move(it->tags);
+                    } else {
+                        sakura::util::log_error("autotag-rollback", "failed to move file back: " + it->im->id);
+                    }
+                }
+                if (!rollbacks.empty()) store.rebuild_index_map_locked();
+                throw;
+            }
+        }
         if (!move_logs.empty()) store.append_move_logs_locked(move_logs);
         json result = {{"ok", true}, {"action", action}, {"processed", processed.size()},
                        {"appliedCount", applied_count}, {"batchId", batch_id}};
@@ -766,7 +823,7 @@ bool handle_tag_batches(core::Store& store, const http::Request& req, http::Resp
         for (const auto& item : record->items) {
             auto* im = store.find_image_locked(item.image_id);
             if (!im) continue;
-            core::ImageTagEdit edit{item.removed, item.added, {}};
+            core::ImageTagEdit edit{item.removed, item.added, item.visible_before};
             const auto protected_tags = store.folder_tags_for_locked(im->folder);
             std::erase_if(edit.remove, [&](const auto& tag) {
                 const auto key = core::to_lower_ascii(core::normalize_tag(tag));
@@ -912,8 +969,14 @@ bool handle_tag_cleanup_and_maintenance(core::Store& store, const http::Request&
         const bool update_vocab = body.value("updateVocab", true);
         if (update_vocab && store.tag_vocab_corrupt()) return fail_json(resp, 500, "标签词典已损坏");
         const auto source = core::to_lower_ascii(from);
+        // 保留字面来源标签 from 不经别名规范化，仅对目标标签 to 做规范化与蕴含展开，防止别名改名误删主词条。
         core::ImageTagEdit edit{{}, {from}, {}};
-        if (!to.empty()) edit.add.push_back(to);
+        if (!to.empty()) {
+            const std::string canon_to = store.canonicalize_tag_locked(to);
+            for (const auto& expanded : store.expand_implies_locked({canon_to})) {
+                edit.add.push_back(store.canonicalize_tag_locked(expanded));
+            }
+        }
         core::TagBatchRecord record;
         for (auto& im : store.images_) {
             if (std::none_of(im.tags.begin(), im.tags.end(), [&](const auto& tag) {

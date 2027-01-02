@@ -1,5 +1,6 @@
 #include "paths.hpp"
 #include "crypto.hpp"
+#include "util.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -149,6 +150,12 @@ std::string generate_password(size_t length) {
         }
     }
     return out;
+}
+
+uint32_t random_u32() {
+    uint32_t value = 0;
+    fill_random(reinterpret_cast<uint8_t*>(&value), sizeof(value));
+    return value;
 }
 
 std::string random_hex(size_t num_bytes) {
@@ -403,11 +410,21 @@ std::vector<uint8_t> resolve_or_init_data_key(const std::filesystem::path& data_
         throw std::runtime_error("Failed finalizing data/.data-master.key");
     }
 #else
-    std::ofstream out(key_path, std::ios::binary | std::ios::trunc);
-    if (!out) throw std::runtime_error("Cannot create data/.data-master.key");
-    out.write(generated.data(), static_cast<std::streamsize>(generated.size()));
-    out.close();
-    if (!out) throw std::runtime_error("Failed writing data/.data-master.key");
+    const auto tmp_path = data_dir / (".data-master.key.tmp." + random_hex(6));
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot create temporary data/.data-master.key");
+        out.write(generated.data(), static_cast<std::streamsize>(generated.size()));
+        out.close();
+        if (!out) {
+            std::filesystem::remove(tmp_path, ec);
+            throw std::runtime_error("Failed writing data/.data-master.key");
+        }
+    }
+    if (!sakura::util::replace_file_atomic(tmp_path, key_path, ec)) {
+        std::filesystem::remove(tmp_path, ec);
+        throw std::runtime_error("Failed finalizing data/.data-master.key");
+    }
 #endif
     return parse_master_key(generated);
 }

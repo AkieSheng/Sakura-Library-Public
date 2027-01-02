@@ -115,15 +115,19 @@ bool Router::handle_visitor(const http::Request& req, http::Response& resp, cons
         }
         const std::string sid = !id.unlock_sid.empty() ? id.unlock_sid : crypto::random_hex(8);
         const json payload = {{"role", "site_unlock"}, {"ver", ver}, {"sid", sid}, {"exp", unix_now() + 7 * 86400}};
-        resp.add_header("Set-Cookie", make_cookie("sakura_site_unlock", crypto::sign_token(sign_key, payload.dump()),
-                                                  7 * 86400, is_https_request(req)));
-        ok_json(resp, {{"ok", true}, {"unlocked", true}});
+        const std::string tok = crypto::sign_token(sign_key, payload.dump());
+        resp.add_header("Set-Cookie", make_cookie("sakura_site_unlock", tok, 7 * 86400, is_https_request(req)));
+        json out = {{"ok", true}, {"unlocked", true}};
+        if (should_echo_native_token(req, "")) out["siteUnlockToken"] = tok;
+        ok_json(resp, std::move(out));
         return true;
     }
 
     if (req.path == "/api/visitor/site-lock" && req.method == "POST") {
         resp.add_header("Set-Cookie", make_cookie("sakura_site_unlock", "", 0, is_https_request(req)));
-        ok_json(resp, {{"ok", true}});
+        json out = {{"ok", true}};
+        if (should_echo_native_token(req, "sakura_site_unlock")) out["siteUnlockToken"] = "";
+        ok_json(resp, std::move(out));
         return true;
     }
 
@@ -187,9 +191,11 @@ bool Router::handle_visitor(const http::Request& req, http::Response& resp, cons
         }
         const std::string sid = !id.unlock_sid.empty() ? id.unlock_sid : crypto::random_hex(8);
         const json payload = {{"role", "vault"}, {"sid", sid}, {"exp", unix_now() + 7 * 86400}, {"locks", std::move(locks_arr)}};
-        resp.add_header("Set-Cookie", make_cookie("sakura_vault", crypto::sign_token(sign_key, payload.dump()),
-                                                  7 * 86400, is_https_request(req)));
-        ok_json(resp, {{"ok", true}, {"folder", target_name}, {"unlocked", true}});
+        const std::string tok = crypto::sign_token(sign_key, payload.dump());
+        resp.add_header("Set-Cookie", make_cookie("sakura_vault", tok, 7 * 86400, is_https_request(req)));
+        json out = {{"ok", true}, {"folder", target_name}, {"unlocked", true}};
+        if (should_echo_native_token(req, "sakura_vault")) out["vaultToken"] = tok;
+        ok_json(resp, std::move(out));
         return true;
     }
 
@@ -201,7 +207,9 @@ bool Router::handle_visitor(const http::Request& req, http::Response& resp, cons
         while (!folder.empty() && folder.back() == '/') folder.pop_back();
         if (folder.empty()) {
             resp.add_header("Set-Cookie", make_cookie("sakura_vault", "", 0, is_https_request(req)));
-            ok_json(resp, {{"ok", true}});
+            json out = {{"ok", true}};
+            if (should_echo_native_token(req, "sakura_vault")) out["vaultToken"] = "";
+            ok_json(resp, std::move(out));
             return true;
         }
         const std::string drop_key = core::to_lower_ascii(folder);
@@ -221,15 +229,18 @@ bool Router::handle_visitor(const http::Request& req, http::Response& resp, cons
                 locks_arr.push_back(json::array({crypto::sha256_hex(lkey).substr(0, 16), vit->second}));
             }
         }
+        std::string next_tok;
         if (locks_arr.empty()) {
             resp.add_header("Set-Cookie", make_cookie("sakura_vault", "", 0, is_https_request(req)));
         } else {
             const std::string sid = !id.unlock_sid.empty() ? id.unlock_sid : crypto::random_hex(8);
             const json payload = {{"role", "vault"}, {"sid", sid}, {"exp", unix_now() + 7 * 86400}, {"locks", std::move(locks_arr)}};
-            resp.add_header("Set-Cookie", make_cookie("sakura_vault", crypto::sign_token(sign_key, payload.dump()),
-                                                      7 * 86400, is_https_request(req)));
+            next_tok = crypto::sign_token(sign_key, payload.dump());
+            resp.add_header("Set-Cookie", make_cookie("sakura_vault", next_tok, 7 * 86400, is_https_request(req)));
         }
-        ok_json(resp, {{"ok", true}, {"folder", folder}});
+        json out = {{"ok", true}, {"folder", folder}};
+        if (should_echo_native_token(req, "sakura_vault")) out["vaultToken"] = next_tok;
+        ok_json(resp, std::move(out));
         return true;
     }
 
@@ -328,6 +339,18 @@ bool Router::handle_visitor(const http::Request& req, http::Response& resp, cons
             if (filter.exclude_series && store_.is_series_folder_locked(im.folder)) continue;
             if (store_.is_folder_locked_locked(im.folder)) continue;
             if (!core::matches_query(im, filter)) continue;
+            if (!filter.folder.empty() && !store_.folder_locks_.empty()) {
+                const auto fkey = core::to_lower_ascii(filter.folder);
+                const auto matches_path = [&](const std::string& folder) {
+                    const auto cur = core::to_lower_ascii(folder);
+                    return cur == fkey || (cur.size() > fkey.size() && cur.starts_with(fkey) && cur[fkey.size()] == '/');
+                };
+                const bool primary_hit = matches_path(im.folder);
+                const bool visible_extra_hit = std::any_of(im.extra_folders.begin(), im.extra_folders.end(), [&](const auto& ef) {
+                    return matches_path(ef) && store_.is_folder_allowed_for_viewer_locked(ef, false, id.unlocked_folders);
+                });
+                if (!primary_hit && !visible_extra_hit) continue;
+            }
             if (!core::image_allowed_by_rating(im, unrestricted, allowed)) continue;
             fallback.push_back(&im);
             if (!seen.count(im.id)) pool.push_back(&im);
@@ -339,7 +362,7 @@ bool Router::handle_visitor(const http::Request& req, http::Response& resp, cons
             thread_local std::mt19937_64 rng(std::random_device{}());
             const auto explicit_seed = req.query_param("seed");
             seed = explicit_seed.empty() ? rng() : std::strtoull(explicit_seed.c_str(), nullptr, 10);
-            image_json = store_.image_to_card_locked(*chosen[seed % chosen.size()], uptr, false, {});
+            image_json = store_.image_to_card_locked(*chosen[seed % chosen.size()], uptr, false, id.unlocked_folders);
             sign_card_urls_locked(image_json, id, store_.is_site_locked_locked(), effective_user_signing_key(store_.admin_));
         }
         ok_json(resp, {

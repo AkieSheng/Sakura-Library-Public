@@ -17,6 +17,8 @@
     loading: false,
   };
   let lastData;
+  let loadPending = false;
+  let loadEpoch = 0;
 
   function renderStats(data) {
     const host = $('rankStats');
@@ -78,17 +80,12 @@
     const grid = $('rankGrid');
     grid.textContent = '';
     state.items.forEach((item, idx) => {
-      const fig = document.createElement('figure');
-      fig.className = 'card';
-      fig.style.aspectRatio = '1 / 1';
-      fig.tabIndex = 0;
-      fig.setAttribute('role', 'button');
-      labelCard(fig, item);
-
-      // 排行榜卡片统一走单档紧凑 WebP，点击灯箱加载真实原图清晰度。
-      const w = (window.innerWidth || 1280) <= 640 ? 240 : 320;
-      const img = UI.thumbImage(item, { small: API.imageUrl(item, w), width: w, big: null, priority: idx < 8 ? 'high' : 'low' });
-      fig.appendChild(img);
+      const fig = UI.createImageCard(item, {
+        width: UI.cardThumbWidth(),
+        priority: idx < 8 ? 'high' : 'low',
+        ariaLabel: t('rank.imageLikesLabel', { name: item.name, count: item.likes }),
+        onOpen: () => Lightbox.open(item, state.items, idx),
+      });
 
       // 名次徽标（左上角）
       const badge = document.createElement('span');
@@ -129,15 +126,6 @@
         },
       }));
 
-      const open = (e) => {
-        if (e) e.preventDefault();
-        Lightbox.open(item, state.items, idx);
-      };
-      fig.addEventListener('click', open);
-      fig.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
-      });
-
       grid.appendChild(fig);
     });
   }
@@ -155,13 +143,18 @@
   }
 
   async function load() {
-    if (state.loading) return;
+    if (state.loading) {
+      loadPending = true;
+      return;
+    }
 
     state.loading = true;
+    const reqEpoch = ++loadEpoch;
     const grid = $('rankGrid');
     grid.setAttribute('aria-busy', 'true');
     try {
       const data = await API.leaderboard(state.page, state.pageSize);
+      if (reqEpoch !== loadEpoch || loadPending) return;
       state.items = data.items || [];
       state.total = data.total || 0;
       state.pageCount = data.pageCount || 1;
@@ -175,6 +168,7 @@
       const empty = $('rankEmpty');
       if (empty) empty.classList.toggle('is-hidden', state.items.length > 0);
     } catch (err) {
+      if (reqEpoch !== loadEpoch) return;
       // 未登录或会话过期：后端返回 401
       if (err.status === 401) {
         state.loaded = false;
@@ -186,6 +180,10 @@
     } finally {
       state.loading = false;
       grid.removeAttribute('aria-busy');
+      if (loadPending) {
+        loadPending = false;
+        load();
+      }
     }
   }
 
@@ -212,10 +210,20 @@
     if (lastData && view && !view.classList.contains('is-hidden')) renderLocale();
   });
 
-  // 登录 / 退出后，榜单的可见性与内容都会变：作废缓存，正在看就立刻重载
+  // 登录 / 退出后，榜单的可见性与内容都会变：作废缓存与旧 DOM，正在看就立刻重载
   document.addEventListener('user:changed', () => {
     state.loaded = false;
     state.dirty = true;
+    state.items = [];
+    state.total = 0;
+    state.pageCount = 1;
+    state.page = 1;
+    lastData = undefined;
+    loadEpoch += 1;
+    for (const id of ['rankGrid', 'rankStats', 'rankUsers', 'rankCount', 'rankPager']) {
+      const el = $(id);
+      if (el) el.textContent = '';
+    }
     const view = document.getElementById('view-rank');
     if (view && !view.classList.contains('is-hidden')) Rank.onShow();
   });

@@ -754,7 +754,7 @@
         <span class="settings-card-icon" data-icon="info"></span>
         <div>
           <h3 data-i18n="settingsPage.siteInfoTitle">站点信息与帮助</h3>
-          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.6</p>
+          <p class="muted" id="settingsVersion"><span data-i18n="settingsPage.versionLabel">站点版本：</span> v1.7.0</p>
         </div>
       </div>
       <div class="row-actions settings-info-actions">
@@ -1010,9 +1010,9 @@
                 <option value="95">≥95%</option>
               </select>
               <select id="autotagPageSize" aria-label="每页显示数量" data-i18n-aria-label="admin.autotagPageSize">
-                <option value="24">24 / 页</option>
-                <option value="50" selected>50 / 页</option>
-                <option value="100">100 / 页</option>
+                <option value="24" data-i18n="admin.autotagPageSize24">24 / 页</option>
+                <option value="50" selected data-i18n="admin.autotagPageSize50">50 / 页</option>
+                <option value="100" data-i18n="admin.autotagPageSize100">100 / 页</option>
               </select>
               <button class="btn btn-sm" id="btnAutotagReload" type="button" data-i18n="admin.imagesReload">刷新</button>
               <button class="btn btn-sm btn-primary" id="btnAutotagApplyAll" type="button" data-i18n="admin.autotagApplyAll">全部采纳</button>
@@ -1085,7 +1085,7 @@
             <label><span data-i18n="admin.siteName">站点名</span> <input type="text" id="setSiteName"></label>
             <label><span data-i18n="admin.siteNameEn">英文副标题</span> <input type="text" id="setSiteNameEn"></label>
             <label><span data-i18n="admin.siteTagline">首页标语</span> <input type="text" id="setTagline"></label>
-            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.6" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
+            <label><span data-i18n="admin.siteVersion">站点版本</span> <input type="text" id="setVersion" maxlength="24" placeholder="例如 v1.7.0" data-i18n-placeholder="admin.siteVersionPlaceholder" autocomplete="off"></label>
             <label><span data-i18n="admin.sitePageSize">桌面每页图片数</span> <input type="number" id="setPageSize" min="12" max="200"></label>
           </div>
           <label class="check"><input type="checkbox" id="setHeroEnabled"> <span data-i18n="admin.siteHeroEnabled">首页显示随机主图</span></label>
@@ -1632,7 +1632,7 @@
 </div>
 
 <!-- 全屏沉浸式灯箱：铺满视口、周边以当前图片模糊氛围色填充，右下保留红心，左下收拢三点展开菜单 -->
-<div class="lightbox is-hidden" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
+<div class="lightbox is-hidden" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览" data-i18n-aria-label="lightbox.dialogLabel">
   <div class="lb-ambient" id="lbAmbient" aria-hidden="true"></div>
   <div class="lb-backdrop" id="lbBackdrop"></div>
   <div class="lb-stage" id="lbStage">
@@ -1645,7 +1645,7 @@
   <button class="lb-nav lb-prev" id="lbPrev" type="button" aria-label="上一张" data-i18n-aria-label="lightbox.prev">‹</button>
   <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="下一张" data-i18n-aria-label="lightbox.next">›</button>
   <div class="lb-corner-left">
-    <div class="lb-menu is-hidden" id="lbMenu" role="menu" aria-label="图片操作与详情"></div>
+    <div class="lb-menu is-hidden" id="lbMenu" role="menu" aria-label="图片操作与详情" data-i18n-aria-label="lightbox.menuLabel"></div>
     <button class="lb-fab lb-menu-btn" id="lbMenuToggle" type="button" aria-haspopup="menu" aria-expanded="false"
             aria-label="更多操作与图片详情" title="更多操作与图片详情"
             data-i18n-aria-label="lightbox.moreActions" data-i18n-title="lightbox.moreActions">

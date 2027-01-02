@@ -27,6 +27,26 @@ static json community_ratings(const core::ImageItem& image) {
     return tags;
 }
 
+enum class CommunityVis { Visible, Blurred, Hidden };
+
+static CommunityVis classify_community_visibility(const core::ImageItem& im, bool unrestricted,
+                                                  const std::unordered_set<std::string>& allowed) {
+    if (core::image_allowed_by_rating(im, unrestricted, allowed)) return CommunityVis::Visible;
+    if (unrestricted) return CommunityVis::Hidden;
+    bool has_disallowed_sens = false;
+    bool has_disallowed_ai = false;
+    const bool allow_ai = allowed.contains("ai");
+    for (const auto& tag : im.tags) {
+        const auto lower = core::to_lower_ascii(tag);
+        if (lower == "ai" && !allow_ai) has_disallowed_ai = true;
+        if ((lower == "r18" || lower == "coser" || lower == "cos") && !allowed.contains(lower == "cos" ? "coser" : lower)) {
+            has_disallowed_sens = true;
+        }
+    }
+    // 社区保留 R18/Coser 的打码占位卡片，但严格隐藏未开启的 AI 或全年龄类别，防止绕过分级筛选。
+    return (has_disallowed_sens && !has_disallowed_ai) ? CommunityVis::Blurred : CommunityVis::Hidden;
+}
+
 bool Router::require_community_access(http::Response& resp, const Identity& id) {
     return id.is_admin || require_user(resp, id);
 }
@@ -34,24 +54,29 @@ bool Router::require_community_access(http::Response& resp, const Identity& id) 
 void Router::issue_user_session(const http::Request& req, http::Response& resp, const std::string& signing_key,
                                 const std::string& uid, const std::string& username, const std::string& email_disp,
                                 bool email_verified, const std::string& created_utc, const std::string& salt) {
-    const auto risk = ip_classifier_.classify(resolved_client_ip(req), req.header("cf-ipcountry"));
+    const auto risk = ip_classifier_.classify(resolved_client_ip(req), trusted_cf_country(req));
     const bool need_hv = risk.requires_human_verify();
     const json payload = {{"role", "user"}, {"uid", uid}, {"sid", crypto::random_hex(16)},
                           {"exp", unix_now() + 30 * 86400}, {"version", salt}, {"hv", !need_hv}};
-    resp.add_header("Set-Cookie", make_cookie("sakura_user", crypto::sign_token(signing_key, payload.dump()),
-                                              30 * 86400, is_https_request(req)));
-    ok_json(resp, {
+    const std::string token = crypto::sign_token(signing_key, payload.dump());
+    resp.add_header("Set-Cookie", make_cookie("sakura_user", token, 30 * 86400, is_https_request(req)));
+    json body = {
         {"ok", true}, {"authenticated", true},
         {"user", {{"id", uid}, {"username", username}, {"email", nullable_str(email_disp)},
                   {"emailVerified", email_verified}, {"createdUtc", created_utc}}},
         {"humanVerifyRequired", need_hv},
         {"ipRisk", ip_risk_json(risk)},
-    });
+    };
+    if (should_echo_native_token(req, "")) body["token"] = token;
+    ok_json(resp, std::move(body));
 }
 
 bool Router::handle_user(const http::Request& req, http::Response& resp, const Identity& id) {
     if (req.method == "POST" && req.header("x-review-action") != "1" &&
         (req.path == "/api/user/like" ||
+         req.path == "/api/user/rating" ||
+         req.path == "/api/user/tag-suggestion" ||
+         req.path == "/api/user/upload" ||
          req.path == "/api/user/review-permission" || req.path == "/api/user/review-rules" ||
          req.path == "/api/user/moderation" || req.path == "/api/user/image-tags" ||
          req.path == "/api/user/direct-upload" ||
@@ -118,7 +143,7 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
         };
         lk.unlock();
         if (!id.human_verified) {
-            resp_j["ipRisk"] = ip_risk_json(ip_classifier_.classify(resolved_client_ip(req), req.header("cf-ipcountry")));
+            resp_j["ipRisk"] = ip_risk_json(ip_classifier_.classify(resolved_client_ip(req), trusted_cf_country(req)));
         } else {
             resp_j["ipRisk"] = nullptr;
         }
@@ -165,9 +190,11 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
         }
         json tok_payload = {{"role", "user"}, {"uid", id.user_id}, {"sid", crypto::random_hex(16)},
                             {"exp", unix_now() + 30 * 86400}, {"version", id.user_salt}, {"hv", true}};
-        resp.add_header("Set-Cookie", make_cookie("sakura_user", crypto::sign_token(key, tok_payload.dump()),
-                                                  30 * 86400, is_https_request(req)));
-        ok_json(resp, {{"ok", true}, {"verified", true}});
+        const std::string token = crypto::sign_token(key, tok_payload.dump());
+        resp.add_header("Set-Cookie", make_cookie("sakura_user", token, 30 * 86400, is_https_request(req)));
+        json out = {{"ok", true}, {"verified", true}};
+        if (should_echo_native_token(req, "sakura_user")) out["token"] = token;
+        ok_json(resp, std::move(out));
         return true;
     }
 
@@ -198,8 +225,6 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
         bool exists = false;
         bool owned_by_other = false;
         bool already_bound_self = false;
-        bool banned = false;
-        std::string ban_reason;
         {
             std::shared_lock lk(store_.mutex());
             for (const auto& u : store_.users_) {
@@ -208,9 +233,6 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
                 if (purpose == "bind") {
                     if (u.id != id.user_id) owned_by_other = true;
                     else if (u.email_verified) already_bound_self = true;
-                } else {
-                    banned = u.banned;
-                    ban_reason = u.ban_reason;
                 }
                 break;
             }
@@ -233,10 +255,7 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
                 err_json(resp, 400, "该邮箱尚未绑定账号");
                 return true;
             }
-            if (banned) {
-                err_json(resp, 403, "账号已被封禁：" + ban_reason);
-                return true;
-            }
+            // 封禁状态与私有原因仅在邮箱归属验证通过后的 login / reset-password 分支核查，防止未认证枚举。
         }
         const std::string verify_addr = env_str("SAKURA_VERIFY_EMAIL", "verify@akie.dpdns.org");
         auto ch = email_verify_mgr_.start_challenge(chk.normalized_email, chk.display_email,
@@ -287,6 +306,7 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
             return true;
         }
         std::string uname, created;
+        core::UsersSnapshot users_snap;
         {
             std::unique_lock lk(store_.mutex());
             for (const auto& u : store_.users_) {
@@ -306,8 +326,9 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
             it->email_verified = true;
             uname = it->username;
             created = it->created_utc;
-            store_.save_users_locked();
+            users_snap = store_.snapshot_users_locked();
         }
+        store_.flush_users_snapshot(users_snap);
         ok_json(resp, {
             {"ok", true},
             {"user", {{"id", id.user_id}, {"username", uname},
@@ -376,7 +397,9 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
             created = it->created_utc;
             email_disp = it->email;
             key = effective_user_signing_key(store_.admin_);
-            store_.save_users_locked();
+            auto users_snap = store_.snapshot_users_locked();
+            lk.unlock();
+            store_.flush_users_snapshot(users_snap);
         }
         issue_user_session(req, resp, key, uid, actual_name, email_disp, true, created, s);
         return true;
@@ -459,7 +482,9 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
             created = ua.created_utc;
             key = effective_user_signing_key(store_.admin_);
             store_.users_.push_back(std::move(ua));
-            store_.save_users_locked();
+            auto users_snap = store_.snapshot_users_locked();
+            lk.unlock();
+            store_.flush_users_snapshot(users_snap);
         }
         issue_user_session(req, resp, key, uid, uname, using_email ? email_chk.display_email : "",
                            using_email, created, s);
@@ -503,7 +528,9 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
             created = it->created_utc;
             salt = it->salt;
             key = effective_user_signing_key(store_.admin_);
-            store_.save_users_locked();
+            auto users_snap = store_.snapshot_users_locked();
+            lk.unlock();
+            store_.flush_users_snapshot(users_snap);
         } else {
             // 邮箱（或兼容老用户名）+ 口令登录
             std::string account = body.value("account", body.value("email", body.value("username", "")));
@@ -548,7 +575,9 @@ bool Router::handle_user_auth(const http::Request& req, http::Response& resp, co
             email_verified = it->email_verified;
             created = it->created_utc;
             key = effective_user_signing_key(store_.admin_);
-            store_.save_users_locked();
+            auto users_snap = store_.snapshot_users_locked();
+            lk.unlock();
+            store_.flush_users_snapshot(users_snap);
         }
         issue_user_session(req, resp, key, uid, actual_name, email_disp, email_verified, created, salt);
         return true;
@@ -573,22 +602,28 @@ bool Router::handle_user_social(const http::Request& req, http::Response& resp, 
         bool unrestricted;
         std::unordered_set<std::string> allowed;
         resolve_rating(id, unrestricted, allowed);
-        std::unique_lock lk(store_.mutex());
-        auto image = store_.id_to_idx_.find(iid);
-        if (image == store_.id_to_idx_.end() || !store_.images_[image->second].visible ||
-            !store_.image_allowed_by_folder_locks_locked(store_.images_[image->second], id.is_admin, id.unlocked_folders) ||
-            !core::image_allowed_by_rating(store_.images_[image->second], unrestricted, allowed)) {
-            err_json(resp, 404, "图片不存在");
-            return true;
-        }
         bool liked = false;
-        if (auto* u = store_.find_user_locked(id.user_id)) {
-            auto it = std::find(u->liked_ids.begin(), u->liked_ids.end(), iid);
-            if (it != u->liked_ids.end()) { u->liked_ids.erase(it); liked = false; }
-            else { u->liked_ids.push_back(iid); liked = true; }
-            store_.save_users_locked(true);
+        int likes_count = 0;
+        core::UsersSnapshot users_snap;
+        {
+            std::unique_lock lk(store_.mutex());
+            auto image = store_.id_to_idx_.find(iid);
+            if (image == store_.id_to_idx_.end() || !store_.images_[image->second].visible ||
+                !store_.image_allowed_by_folder_locks_locked(store_.images_[image->second], id.is_admin, id.unlocked_folders) ||
+                !core::image_allowed_by_rating(store_.images_[image->second], unrestricted, allowed)) {
+                err_json(resp, 404, "图片不存在");
+                return true;
+            }
+            if (auto* u = store_.find_user_locked(id.user_id)) {
+                auto it = std::find(u->liked_ids.begin(), u->liked_ids.end(), iid);
+                if (it != u->liked_ids.end()) { u->liked_ids.erase(it); liked = false; }
+                else { u->liked_ids.push_back(iid); liked = true; }
+                users_snap = store_.snapshot_users_locked(true);
+            }
+            likes_count = store_.image_likes_locked(iid);
         }
-        ok_json(resp, {{"ok", true}, {"id", iid}, {"liked", liked}, {"likes", store_.image_likes_locked(iid)}});
+        store_.flush_users_snapshot(users_snap);
+        ok_json(resp, {{"ok", true}, {"id", iid}, {"liked", liked}, {"likes", likes_count}});
         return true;
     }
 
@@ -704,13 +739,13 @@ bool Router::handle_user_social(const http::Request& req, http::Response& resp, 
                 const auto& image = store_.images_[it->second];
                 if (!image.visible) break;
                 if (!store_.image_allowed_by_folder_locks_locked(image, id.is_admin, id.unlocked_folders)) break;
+                const auto vis = classify_community_visibility(image, unrestricted, allowed);
+                if (vis == CommunityVis::Hidden) break;
                 image_id = image.id;
                 is_restricted = site_locked || !image.visible ||
                                 store_.is_folder_locked_locked(image.folder) ||
                                 std::any_of(image.tags.begin(), image.tags.end(), core::is_display_category_tag);
-                for (const auto& tag : community_ratings(image)) {
-                    if (!unrestricted && !allowed.contains(core::to_lower_ascii(tag.get<std::string>()))) blur = true;
-                }
+                blur = (vis == CommunityVis::Blurred);
                 break;
             }
         }
@@ -765,11 +800,10 @@ bool Router::handle_user_social(const http::Request& req, http::Response& resp, 
             const auto& im = store_.images_[idx->second];
             if (!im.visible) continue;
             if (!store_.image_allowed_by_folder_locks_locked(im, id.is_admin, id.unlocked_folders)) continue;
+            const auto vis = classify_community_visibility(im, unrestricted, allowed);
+            if (vis == CommunityVis::Hidden) continue;
+            const bool blurred = (vis == CommunityVis::Blurred);
             const auto sens = community_ratings(im);
-            bool blurred = false;
-            for (const auto& tag : sens) {
-                if (!unrestricted && !allowed.contains(core::to_lower_ascii(tag.get<std::string>()))) blurred = true;
-            }
             contributors.insert(it->username);
             json row = store_.image_to_card_locked(im, uptr, id.is_admin, id.unlocked_folders);
             row["uploadId"] = it->id;
@@ -781,7 +815,13 @@ bool Router::handle_user_social(const http::Request& req, http::Response& resp, 
             std::string preview_url = "/api/user/community/" + it->id + "/preview";
             if (blurred) {
                 row["id"] = nullptr;
-                for (auto key : {"thumb", "small", "medium", "full"}) row.erase(key);
+                for (auto key : {"thumb", "small", "medium", "full",
+                                 "sourceUrl", "pixivId", "danbooruId", "artist", "extraFolders"}) {
+                    row.erase(key);
+                }
+                row["name"] = "";
+                row["folder"] = "";
+                row["tags"] = sens;
             } else {
                 sign_card_urls_locked(row, id, site_locked, sign_key);
                 if (row.contains("mediaExp") && row.contains("mediaSig")) {
@@ -921,8 +961,11 @@ bool Router::handle_user_account(const http::Request& req, http::Response& resp,
                 if (tags.empty()) { err_json(resp, 400, "请至少选择一个显示类别"); return true; }
                 u->rating_tags = std::move(tags);
                 u->has_rating_scope = true;
-                store_.save_users_locked();
-                ok_json(resp, {{"ok", true}, {"ratingTags", u->rating_tags}});
+                auto saved_tags = u->rating_tags;
+                auto users_snap = store_.snapshot_users_locked();
+                lk.unlock();
+                store_.flush_users_snapshot(users_snap);
+                ok_json(resp, {{"ok", true}, {"ratingTags", saved_tags}});
                 return true;
             }
         }
@@ -939,16 +982,20 @@ bool Router::handle_user_account(const http::Request& req, http::Response& resp,
         }
         const auto day = store_.ensure_invite_code()["day"].get<std::string>();
         bool already_unlocked = false;
-        std::unique_lock lk(store_.mutex());
-        if (auto* u = store_.find_user_locked(id.user_id)) {
-            already_unlocked = u->rating_unlocked;
-            if (!u->rating_unlocked) {
-                u->rating_unlocked = true;
-                u->rating_unlocked_utc = core::now_utc_iso();
-                u->rating_unlocked_day = day;
-                store_.save_users_locked();
+        core::UsersSnapshot users_snap;
+        {
+            std::unique_lock lk(store_.mutex());
+            if (auto* u = store_.find_user_locked(id.user_id)) {
+                already_unlocked = u->rating_unlocked;
+                if (!u->rating_unlocked) {
+                    u->rating_unlocked = true;
+                    u->rating_unlocked_utc = core::now_utc_iso();
+                    u->rating_unlocked_day = day;
+                    users_snap = store_.snapshot_users_locked();
+                }
             }
         }
+        store_.flush_users_snapshot(users_snap);
         ok_json(resp, {{"ok", true}, {"unlocked", true}, {"alreadyUnlocked", already_unlocked},
                        {"hint", "已解锁限制级内容，请自行勾选显示范围"}});
         return true;
@@ -978,9 +1025,14 @@ bool Router::handle_user_account(const http::Request& req, http::Response& resp,
                 if (sakura::util::utf8_codepoints(nb) > 20) { err_json(resp, 400, "个人简介最多 20 个字符"); return true; }
                 u->bio = std::move(nb);
             }
-            store_.save_users_locked();
-            ok_json(resp, {{"ok", true}, {"username", u->username}, {"bio", u->bio},
-                           {"user", {{"id", u->id}, {"username", u->username}, {"bio", u->bio}}}});
+            auto saved_id = u->id;
+            auto saved_username = u->username;
+            auto saved_bio = u->bio;
+            auto users_snap = store_.snapshot_users_locked();
+            lk.unlock();
+            store_.flush_users_snapshot(users_snap);
+            ok_json(resp, {{"ok", true}, {"username", saved_username}, {"bio", saved_bio},
+                           {"user", {{"id", saved_id}, {"username", saved_username}, {"bio", saved_bio}}}});
             return true;
         }
         err_json(resp, 400, "账号不存在");
@@ -1024,14 +1076,18 @@ bool Router::handle_user_account(const http::Request& req, http::Response& resp,
             it->salt = new_salt;
             it->iterations = crypto::kDefaultPbkdf2Iterations;
             key = effective_user_signing_key(store_.admin_);
-            store_.save_users_locked();
+            auto users_snap = store_.snapshot_users_locked();
+            lk.unlock();
+            store_.flush_users_snapshot(users_snap);
         }
         // 续签当前会话 Cookie，保证用户自己改密不断线，同时旧设备旧盐令牌立即失效。
         json tok_payload = {{"role", "user"}, {"uid", id.user_id}, {"sid", crypto::random_hex(16)},
                             {"exp", unix_now() + 30 * 86400}, {"version", new_salt}, {"hv", id.human_verified}};
-        resp.add_header("Set-Cookie", make_cookie("sakura_user", crypto::sign_token(key, tok_payload.dump()),
-                                                  30 * 86400, is_https_request(req)));
-        ok_json(resp, {{"ok", true}});
+        const std::string token = crypto::sign_token(key, tok_payload.dump());
+        resp.add_header("Set-Cookie", make_cookie("sakura_user", token, 30 * 86400, is_https_request(req)));
+        json out = {{"ok", true}};
+        if (should_echo_native_token(req, "sakura_user")) out["token"] = token;
+        ok_json(resp, std::move(out));
         return true;
     }
 
@@ -1191,11 +1247,13 @@ bool Router::handle_user_submissions(const http::Request& req, http::Response& r
             {"width", sub.width}, {"height", sub.height}, {"tags", sub.tags},
             {"status", sub.status}, {"createdUtc", sub.created_utc},
         };
+        core::ReviewsSnapshot reviews_snap;
         {
             std::unique_lock lk(store_.mutex());
             store_.uploads_.push_back(std::move(sub));
-            store_.save_reviews_locked();
+            reviews_snap = store_.snapshot_reviews_locked();
         }
+        store_.flush_reviews_snapshot(reviews_snap);
         ok_json(resp, {{"ok", true}, {"id", sid}, {"upload", std::move(upload_dto)}});
         return true;
     }
@@ -1270,7 +1328,9 @@ bool Router::handle_user_submissions(const http::Request& req, http::Response& r
             }
             dto = {{"id", merged->id}, {"imageId", merged->image_id}, {"tags", merged->tags},
                    {"status", merged->status}, {"createdUtc", merged->created_utc}};
-            store_.save_reviews_locked();
+            auto reviews_snap = store_.snapshot_reviews_locked();
+            lk.unlock();
+            store_.flush_reviews_snapshot(reviews_snap);
         }
         ok_json(resp, {{"ok", true}, {"suggestion", std::move(dto)}});
         return true;
@@ -1330,7 +1390,9 @@ bool Router::handle_user_submissions(const http::Request& req, http::Response& r
             }
             dto = {{"id", merged->id}, {"imageId", merged->image_id}, {"reason", merged->reason},
                    {"status", merged->status}, {"createdUtc", merged->created_utc}};
-            store_.save_reviews_locked();
+            auto reviews_snap = store_.snapshot_reviews_locked();
+            lk.unlock();
+            store_.flush_reviews_snapshot(reviews_snap);
         }
         ok_json(resp, {{"ok", true}, {"request", std::move(dto)}});
         return true;

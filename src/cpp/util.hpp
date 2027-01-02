@@ -1,10 +1,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -101,6 +104,26 @@ inline void remove_quiet(const std::filesystem::path& p) {
     if (p.empty()) return;
     std::error_code ec;
     std::filesystem::remove(p, ec);
+}
+
+inline std::atomic<uint64_t>& log_write_failure_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t log_write_failures() {
+    return log_write_failure_counter().load(std::memory_order_relaxed);
+}
+
+inline void log_error(std::string_view tag, std::string_view message) {
+    static std::mutex log_mtx;
+    std::lock_guard<std::mutex> lock(log_mtx);
+    std::cerr << '[' << tag << "] " << message << '\n';
+    std::cerr.flush();
+    if (!std::cerr.good()) {
+        log_write_failure_counter().fetch_add(1, std::memory_order_relaxed);
+        std::cerr.clear();
+    }
 }
 
 } // namespace sakura::util

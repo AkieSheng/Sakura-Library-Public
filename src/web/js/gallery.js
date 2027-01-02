@@ -22,6 +22,14 @@
     return pageLimit;
   }
 
+  function safeLocalGet(key) {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  function safeLocalSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (_) { /* ignore */ }
+  }
+
   const state = {
     q: '',
     tags: [],          // 包含（精确标签）
@@ -31,8 +39,8 @@
     minRes: '',
     likedOnly: false,
     tagMode: 'and',
-    sidebarMode: localStorage.getItem('sakura_sidebar_mode') === 'folders' ? 'folders' : 'tags',
-    tagSort: localStorage.getItem('sakura_tag_sort') === 'name' ? 'name' : 'count',
+    sidebarMode: safeLocalGet('sakura_sidebar_mode') === 'folders' ? 'folders' : 'tags',
+    tagSort: safeLocalGet('sakura_tag_sort') === 'name' ? 'name' : 'count',
     sort: 'random',
     page: 1,
     pageSize: preferredPageSize(),
@@ -45,36 +53,26 @@
 
   let tagCounts = [];
   let tagRequest = 0;
+  let folderRequest = 0;
+  let pendingLikedOnly = false;
   let loadPending = false;
   /** 目录列表（服务端给的是「点进去能看到多少张」，含子目录）。检索时与标签一起列在左侧。 */
   let folderCounts = [];
 
-  /** 卡片缩略图宽度：单档极速 WebP（窄屏 240px / 桌面 320px），点击灯箱自动加载原图全分辨率。 */
-  function cardThumbWidth() {
-    return (window.innerWidth || 1280) <= 640 ? 240 : 320;
-  }
-
   /** 卡片：单档高压缩 WebP 一次上屏，请求数减半且体积大降，点开灯箱即可查看原始分辨率。 */
   function cardEl(item, onOpen, index) {
-    const fig = document.createElement('figure');
-    fig.className = 'card';
-    // 参考 Pixiv 做法：列表缩略图统一为 1:1 正方形并居中显示，点击进入灯箱才展示原图完整长宽比
-    fig.style.aspectRatio = '1 / 1';
-    fig.dataset.id = item.id;
-    fig.tabIndex = 0;
-    fig.setAttribute('role', 'button');
-    fig.setAttribute('aria-label', t('gallery.imageAria', { name: item.name, folder: item.folder }));
-
-    const thumbW = cardThumbWidth();
-    const img = UI.thumbImage(item, {
-      small: API.imageUrl(item, thumbW),
-      width: thumbW,
-      big: null,
-      priority: index < 10 ? 'high' : 'low',
-    });
-    fig.appendChild(img);
-
     const isSeries = item.seriesCount > 1 && item.seriesFolder;
+    const fig = UI.createImageCard(item, {
+      withDatasetId: true,
+      ariaLabel: t('gallery.imageAria', { name: item.name, folder: item.folder }),
+      width: UI.cardThumbWidth(),
+      priority: index < 10 ? 'high' : 'low',
+      onOpen: () => {
+        if (isSeries) Lightbox.openSeries(item.seriesFolder);
+        else onOpen(item);
+      },
+    });
+
     if (isSeries) {
       fig.classList.add('is-series');
       const badge = document.createElement('span');
@@ -89,16 +87,6 @@
       flag.textContent = t('gallery.adminOnlyBadge');
       fig.appendChild(flag);
     }
-
-    const open = (event) => {
-      if (event) event.preventDefault();
-      if (isSeries) Lightbox.openSeries(item.seriesFolder);
-      else onOpen(item);
-    };
-    fig.addEventListener('click', open);
-    fig.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
-    });
 
     // 红心：固定在缩略图右下角。游客点它会被引导登录。
     fig.appendChild(Auth.likeButton(item, {
@@ -168,8 +156,11 @@
   }
 
   async function loadFolders() {
+    const reqId = ++folderRequest;
     try {
-      folderCounts = await API.folders();
+      const next = await API.folders();
+      if (reqId !== folderRequest) return;
+      folderCounts = next;
       if (state.folder) {
         const cur = state.folder.toLowerCase();
         const blocked = folderCounts.some((entry) => {
@@ -186,7 +177,7 @@
       }
       renderTagList();
     } catch (err) {
-      console.error(err);
+      if (reqId === folderRequest) console.error(err);
     }
   }
 
@@ -711,6 +702,7 @@
       updateSummary();
       state.loaded = true;
     } catch (err) {
+      if (loadPending) return;
       // 首次加载或空列表请求失败时清掉骨架占位，避免界面停留在无限加载骨架。
       if (!state.items.length) {
         grid.textContent = '';
@@ -752,6 +744,12 @@
 
     /** 切到图库视图时调用。访客也能看（公开档），所以这里只负责首次加载。 */
     onShow() {
+      if (pendingLikedOnly && window.Auth?.authenticated) {
+        state.likedOnly = true;
+        pendingLikedOnly = false;
+        syncAdvancedFilterControls();
+        renderActiveFilters();
+      }
       if (!state.loaded) {
         loadTags();
         loadFolders();
@@ -771,15 +769,23 @@
       window.addEventListener('tag-vocab:changed', refreshTagLabels);
 
       document.addEventListener('user:changed', () => {
-        if (!window.Auth?.authenticated && state.likedOnly) {
-          state.likedOnly = false;
-          const likedToggle = $('likedOnlyToggle');
-          if (likedToggle) likedToggle.checked = false;
+        if (pendingLikedOnly && window.Auth?.authenticated) {
+          state.likedOnly = true;
+          pendingLikedOnly = false;
+          syncAdvancedFilterControls();
           renderActiveFilters();
+        } else if (!window.Auth?.authenticated) {
+          pendingLikedOnly = false;
+          if (state.likedOnly) {
+            state.likedOnly = false;
+            const likedToggle = $('likedOnlyToggle');
+            if (likedToggle) likedToggle.checked = false;
+            renderActiveFilters();
+          }
         }
         const view = document.getElementById('view-browse');
         const visible = !!view && !view.classList.contains('is-hidden');
-        if (!state.items.length && !state.loaded && !visible) return;
+        if (!state.items.length && !state.loaded && !state.loading && !visible) return;
         if (state.items.length) {
           const grid = $('grid');
           grid.textContent = '';
@@ -789,6 +795,7 @@
         // 身份变了就重取一次：访客看到的是公开档，登录后可能有新的分级图片进来，
         // 退出登录则要退回公开档 —— 两件事都只能由服务端按新身份重新过滤。
         loadTags();
+        loadFolders();
         load();
       });
 
@@ -853,7 +860,7 @@
       for (const [mode, tab] of Object.entries(sidebarTabs)) {
         tab?.addEventListener('click', () => {
           state.sidebarMode = mode;
-          localStorage.setItem('sakura_sidebar_mode', mode);
+          safeLocalSet('sakura_sidebar_mode', mode);
           syncSidebarMode();
           renderTagList();
         });
@@ -862,7 +869,7 @@
       if (tagSortSelect) tagSortSelect.value = state.tagSort;
       tagSortSelect?.addEventListener('change', (event) => {
         state.tagSort = event.target.value === 'name' ? 'name' : 'count';
-        localStorage.setItem('sakura_tag_sort', state.tagSort);
+        safeLocalSet('sakura_tag_sort', state.tagSort);
         renderTagList();
       });
 
@@ -985,7 +992,15 @@
           state.orientation = ['landscape', 'portrait', 'square'].includes(saved.orientation) ? saved.orientation : '';
           state.minRes = ['2k', '4k'].includes(saved.minRes) ? saved.minRes : '';
           state.tagMode = saved.tagMode === 'or' ? 'or' : 'and';
-          state.likedOnly = !!(saved.likedOnly && window.Auth && Auth.authenticated);
+          if (saved.likedOnly) {
+            if (window.Auth && Auth.authenticated) {
+              state.likedOnly = true;
+              pendingLikedOnly = false;
+            } else {
+              state.likedOnly = false;
+              pendingLikedOnly = true;
+            }
+          }
           $('searchInput').value = state.q;
           $('sortSelect').value = state.sort;
         }
@@ -994,10 +1009,7 @@
       renderActiveFilters();
       bindFolderUnlockModal();
 
-      // 首屏使用已恢复的筛选条件。访客也可加载公开图库。
-      loadTags();
-      loadFolders();
-      load();
+      // 延迟至首次切入图库视图（Gallery.onShow）时发起请求，避免首页首屏浪费 3 次请求并保留登录后恢复 likedOnly 的机会。
 
       window.addEventListener('beforeunload', () => {
         try {
@@ -1006,10 +1018,12 @@
             return;
           }
         } catch (_) { /* ignore */ }
-        sessionStorage.setItem('filters', JSON.stringify({
-          q: state.q, tags: state.tags, exclude: state.exclude, folder: state.folder, sort: state.sort, page: state.page,
-          orientation: state.orientation, minRes: state.minRes, likedOnly: state.likedOnly, tagMode: state.tagMode,
-        }));
+        try {
+          sessionStorage.setItem('filters', JSON.stringify({
+            q: state.q, tags: state.tags, exclude: state.exclude, folder: state.folder, sort: state.sort, page: state.page,
+            orientation: state.orientation, minRes: state.minRes, likedOnly: state.likedOnly || pendingLikedOnly, tagMode: state.tagMode,
+          }));
+        } catch (_) { /* ignore */ }
       });
     },
 
@@ -1053,6 +1067,7 @@
       state.orientation = '';
       state.minRes = '';
       state.likedOnly = false;
+      pendingLikedOnly = false;
       state.tagMode = 'and';
       state.page = 1;
       if ($('searchInput')) $('searchInput').value = '';

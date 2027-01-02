@@ -8,7 +8,7 @@
   const t = (key, params) => I18n.t(key, params);
   const EMAIL_BIND_STORE_KEY = 'sakura_email_bind_flow_v1';
   const emailBindFlow = {
-    challengeId: '', email: '', code: '', verifyAddress: '', mailtoUrl: '',
+    userId: '', challengeId: '', email: '', code: '', verifyAddress: '', mailtoUrl: '',
     expiresAt: 0, verified: false, polling: false, confirming: false, timer: null,
   };
 
@@ -42,6 +42,7 @@
         sessionStorage.removeItem(EMAIL_BIND_STORE_KEY);
         return;
       }
+      emailBindFlow.userId = uid;
       emailBindFlow.challengeId = saved.challengeId;
       emailBindFlow.email = saved.email || '';
       emailBindFlow.code = saved.code || '';
@@ -65,6 +66,7 @@
 
   function resetEmailBindFlow() {
     stopEmailBindPoll();
+    emailBindFlow.userId = '';
     emailBindFlow.challengeId = '';
     emailBindFlow.email = '';
     emailBindFlow.code = '';
@@ -75,8 +77,49 @@
     emailBindFlow.polling = false;
     emailBindFlow.confirming = false;
     saveEmailBindFlow();
+    if ($('profileEmailAddr')) $('profileEmailAddr').textContent = '';
+    if ($('profileEmailCode')) $('profileEmailCode').textContent = '';
+    if ($('profileEmailMailto')) $('profileEmailMailto').removeAttribute('href');
+    if ($('profileEmailVerifyStatus')) $('profileEmailVerifyStatus').textContent = '';
     $('profileEmailBox')?.classList.add('is-hidden');
     $('btnProfileEmailBind')?.classList.add('is-hidden');
+  }
+
+  function clearPersonalDom() {
+    for (const id of [
+      'mineFavGrid', 'mineOvFavGrid', 'mineHistGrid', 'mineOvHistGrid',
+      'mineUploadList', 'mineSuggestionList', 'mineDeletionList',
+      'mineOvSubList', 'userPagePendingList', 'mineFavPager',
+    ]) {
+      const el = $(id);
+      if (el) el.textContent = '';
+    }
+    for (const id of [
+      'mineFavEmpty', 'mineOvFavEmpty', 'mineHistEmpty', 'mineOvHistEmpty',
+      'mineOvSubEmpty', 'userPagePendingEmpty',
+    ]) {
+      $(id)?.classList.remove('is-hidden');
+    }
+    for (const id of ['statFavCount', 'statHistCount', 'statPendingCount', 'statUploadCount']) {
+      const el = $(id);
+      if (el) el.textContent = '0';
+    }
+    for (const id of [
+      'mineFavSummary', 'mineHistSummary', 'mineSubSummary',
+      'userPageName', 'userPageBio', 'upRatingSummary', 'profileEmailStatus',
+    ]) {
+      const el = $(id);
+      if (el) el.textContent = '';
+    }
+    for (const id of ['profileUsername', 'profileEmailInput', 'profileBio']) {
+      const el = $(id);
+      if (el) el.value = '';
+    }
+    const badge = $('userPageEmailBadge');
+    if (badge) {
+      badge.textContent = '';
+      badge.classList.add('is-hidden');
+    }
   }
   /**
    * 每个账号在本机保留的浏览历史条数。它同时是存储上限与页面上显示的上限 ——
@@ -84,6 +127,9 @@
    * 服务端另有 150 个 id 的收件上限，那是防滥用的兜底，与这里的产品上限不是一回事。
    */
   const MAX_HISTORY = 30;
+
+  let lastUserId = '';
+  let userEpoch = 0;
 
   function userId() {
     return window.Auth && Auth.authenticated && Auth.user ? Auth.user.id : null;
@@ -184,7 +230,8 @@
 
   function clearHistory() {
     const key = historyKey();
-    if (key) localStorage.removeItem(key);
+    if (!key) return;
+    try { localStorage.removeItem(key); } catch (_) { /* ignore */ }
   }
 
   const statusLabel = (status) => ({
@@ -414,10 +461,13 @@
 
   async function pollEmailBindOnce() {
     if (!emailBindFlow.challengeId || emailBindFlow.verified || emailBindFlow.polling || emailBindFlow.confirming) return;
+    const cid = emailBindFlow.challengeId;
+    const uid = emailBindFlow.userId;
     emailBindFlow.polling = true;
     const confirmBtn = $('btnProfileEmailBind');
     try {
-      const st = await API.emailVerifyStatus(emailBindFlow.challengeId);
+      const st = await API.emailVerifyStatus(cid);
+      if (emailBindFlow.challengeId !== cid || emailBindFlow.userId !== uid) return;
       if (st.verified) {
         emailBindFlow.verified = true;
         stopEmailBindPoll();
@@ -432,7 +482,9 @@
       }
     } catch (_) { /* 下次轮询继续 */ }
     finally {
-      emailBindFlow.polling = false;
+      if (emailBindFlow.challengeId === cid && emailBindFlow.userId === uid) {
+        emailBindFlow.polling = false;
+      }
     }
   }
 
@@ -462,9 +514,12 @@
       btn.dataset.i18n = 'email.startingBtn';
       btn.textContent = t('email.startingBtn');
     }
+    const startUid = userId() || '';
     resetEmailBindFlow();
     try {
       const res = await API.emailVerifyStart(email, 'bind');
+      if ((userId() || '') !== startUid) return;
+      emailBindFlow.userId = startUid;
       emailBindFlow.challengeId = res.challengeId;
       emailBindFlow.email = res.email;
       emailBindFlow.code = res.code || '—';
@@ -637,8 +692,10 @@
     if (!previewOnly) activeFavoritesPage = page;
     host.textContent = '';
     if (!previewOnly && pager) pager.textContent = '';
+    const reqEpoch = userEpoch;
     try {
       const data = await API.favorites(page, previewOnly ? 8 : 32);
+      if (reqEpoch !== userEpoch) return;
       if (!previewOnly && page !== activeFavoritesPage) return;
       const items = data.items || [];
       if (empty) empty.classList.toggle('is-hidden', items.length > 0);
@@ -675,9 +732,11 @@
       return;
     }
     if (empty) empty.classList.add('is-hidden');
+    const reqEpoch = userEpoch;
     try {
       const slice = previewOnly ? rows.slice(0, 8) : rows;
       const data = await API.history(slice.map((x) => x.id));
+      if (reqEpoch !== userEpoch) return;
       const items = data.items || [];
       const byId = new Map(rows.map((x) => [x.id, x]));
       host.replaceChildren(...items.map((item) => historyCard(item, byId.get(item.id)?.at || 0, items)));
@@ -694,8 +753,10 @@
   }
 
   async function loadMineSubmissions(previewOnly = false) {
+    const reqEpoch = userEpoch;
     try {
       const data = await API.submissions(150);
+      if (reqEpoch !== userEpoch) return;
       const uploads = data.uploads || [];
       const suggestions = data.suggestions || [];
       const deletions = data.deletions || [];
@@ -854,7 +915,16 @@
     document.addEventListener('hero:changed', (event) => record(event.detail && event.detail.id));
     document.addEventListener('image:viewed', (event) => record(event.detail && event.detail.id));
     document.addEventListener('user:changed', () => {
-      stopEmailBindPoll();
+      userEpoch += 1;
+      const uid = userId() || '';
+      const switched = !!(lastUserId && lastUserId !== uid);
+      if (!uid || switched || (emailBindFlow.userId && emailBindFlow.userId !== uid)) {
+        resetEmailBindFlow();
+        clearPersonalDom();
+      } else {
+        stopEmailBindPoll();
+      }
+      lastUserId = uid;
       if (document.body.dataset.view === 'mine') onShowMine();
       if (document.body.dataset.view === 'user') onShowUser();
       if (document.body.dataset.view === 'settings') onShowSettings();

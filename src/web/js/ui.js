@@ -164,12 +164,14 @@
       const move = key === 'ArrowDown' || key === 'ArrowUp';
       if (menu.classList.contains('is-hidden') && move) refresh();
       if (menu.classList.contains('is-hidden') || (!move && key !== 'Enter' && key !== 'Escape')) return;
-      event.preventDefault();
+      if (key !== 'Enter') event.preventDefault();
       if (key === 'Escape') {
         event.stopPropagation();
         close();
       } else if (key === 'Enter') {
-        menu.children[Math.max(0, active)].click();
+        if (active < 0) return;
+        event.preventDefault();
+        menu.children[active].click();
       } else {
         const items = menu.children;
         const step = key === 'ArrowDown' ? 1 : -1;
@@ -472,6 +474,9 @@
       if (!openWrap) return;
       const ctrl = customSelectControllers.get(openWrap);
       if (ctrl) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
         ctrl.close();
         ctrl.trigger.focus();
       }
@@ -661,6 +666,7 @@
   }
 
   function initCustomSelects() {
+    bindGlobalSelectHandlers();
     const run = () => {
       document.querySelectorAll('select').forEach(enhanceSelect);
     };
@@ -689,14 +695,18 @@
 
   function initGlobalModalEsc() {
     const closable = [
-      ['ratingPanel', 'ratingClose'],
+      ['folderLockAdminModal', 'folderLockAdminClose'],
+      ['folderUnlockModal', 'folderUnlockClose'],
+      ['authModal', 'authClose'],
       ['uploadModal', 'uploadClose'],
+      ['deleteSuggestModal', 'deleteSuggestClose'],
       ['tagSuggestModal', 'tagSuggestClose'],
       ['directTagModal', 'directTagClose'],
-      ['deleteSuggestModal', 'deleteSuggestClose'],
-      ['folderUnlockModal', 'folderUnlockClose'],
-      ['folderLockAdminModal', 'folderLockAdminClose'],
-      ['authModal', 'authClose'],
+      ['reviewRulesModal', 'reviewRulesLater'],
+      ['adminUploadModal', 'adminUploadClose'],
+      ['ratingPanel', 'ratingClose'],
+      ['moderationModal', 'moderationClose'],
+      ['reviewPermissionModal', 'reviewPermissionClose'],
     ];
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
@@ -735,6 +745,52 @@
     }, { passive: true, capture: true });
   }
 
+  /** 卡片缩略图宽度：单档极速 WebP（窄屏 240px / 桌面 320px）。 */
+  function cardThumbWidth() {
+    return (window.innerWidth || 1280) <= 640 ? 240 : 320;
+  }
+
+  /** 统一绑定点击与键盘确认（Enter / Space）。 */
+  function bindActivate(el, onActivate) {
+    if (!el || typeof onActivate !== 'function') return el;
+    el.addEventListener('click', onActivate);
+    el.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        onActivate(event);
+      }
+    });
+    return el;
+  }
+
+  /** 图库与排行榜共用的图片卡片骨架。 */
+  function createImageCard(item, opts = {}) {
+    const fig = document.createElement('figure');
+    fig.className = opts.className || 'card';
+    fig.style.aspectRatio = '1 / 1';
+    if (opts.withDatasetId && item?.id) fig.dataset.id = item.id;
+    fig.tabIndex = 0;
+    fig.setAttribute('role', 'button');
+    if (opts.ariaLabel) fig.setAttribute('aria-label', opts.ariaLabel);
+
+    const w = opts.width || cardThumbWidth();
+    const img = thumbImage(item, {
+      small: window.API ? API.imageUrl(item, w) : '',
+      width: w,
+      big: null,
+      priority: opts.priority || 'low',
+    });
+    fig.appendChild(img);
+
+    if (typeof opts.onOpen === 'function') {
+      bindActivate(fig, (event) => {
+        if (event) event.preventDefault();
+        opts.onOpen(item, event);
+      });
+    }
+    return fig;
+  }
+
   let applySeedFn = null;
   initInputModality();
   initRipple();
@@ -745,6 +801,7 @@
 
   window.UI = {
     toast, fmtSize, debounce, fmtDate, parseTags, bindTagAutocomplete, copyText, thumbImage, renderPager, enhanceSelect, syncModalScroll,
+    cardThumbWidth, bindActivate, createImageCard,
     applySeed: (seed) => { if (applySeedFn) applySeedFn(seed); },
   };
 })();

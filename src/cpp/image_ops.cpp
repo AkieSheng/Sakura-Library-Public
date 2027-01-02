@@ -234,6 +234,14 @@ static bool probe_bmp(const std::string& path, ImageInfo& info) {
     return true;
 }
 
+static constexpr int kMaxImageDimension = 20000;
+
+static bool valid_canvas(int width, int height) {
+    return width > 0 && height > 0 &&
+           width <= kMaxImageDimension && height <= kMaxImageDimension &&
+           static_cast<uint64_t>(width) * height <= 100'000'000;
+}
+
 ImageInfo probe_image(const std::string& path) {
     std::ifstream input(path_from_utf8(path), std::ios::binary);
     if (!input) return {};
@@ -254,6 +262,7 @@ ImageInfo probe_image(const std::string& path) {
     } else if (magic.starts_with("\xFF\xD8")) {
         probe_jpeg(path, info);
     }
+    if (info.valid && !valid_canvas(info.width, info.height)) return {};
     return info;
 }
 
@@ -263,14 +272,6 @@ struct RgbImage {
     std::vector<uint8_t> rgb;  // 每像素 3 字节
     int orientation = 1;
 };
-
-static constexpr int kMaxImageDimension = 20000;
-
-static bool valid_canvas(int width, int height) {
-    return width > 0 && height > 0 &&
-           width <= kMaxImageDimension && height <= kMaxImageDimension &&
-           static_cast<uint64_t>(width) * height <= 100'000'000;
-}
 
 // 约束：setjmp/longjmp 会绕过 C++ 栈展开，本函数内不得持有需析构的局部非平凡对象；RAII 资源须由外层管理。
 static bool decode_jpeg_rgb_raw(FILE* fp, jpeg_decompress_struct& cinfo, JpegErrMgr& jerr,
@@ -288,7 +289,7 @@ static bool decode_jpeg_rgb_raw(FILE* fp, jpeg_decompress_struct& cinfo, JpegErr
     cinfo.out_color_space = JCS_RGB;
     out.orientation = jpeg_orientation(cinfo.marker_list);
     const int width = out.orientation >= 5 ? h : w;
-    // 利用 libjpeg DCT 硬件级预缩放加速大图缩略图生成
+    // 利用 libjpeg DCT 硬件级预缩放加速大图缩略图生成（按旋转后宽度判定，避免竖图与条漫被过度缩窄）
     if (target_w > 0 && width >= target_w * 2) {
         cinfo.scale_num = 1;
         if (width >= target_w * 8) cinfo.scale_denom = 8;
@@ -634,10 +635,10 @@ static RgbImage resize_rgb_area(const RgbImage& src, int dst_w, int dst_h) {
     build_spans(src.w, dst_w, hspans, hweights);
     build_spans(src.h, dst_h, vspans, vweights);
 
-    std::vector<float> horiz(static_cast<size_t>(src.h) * dst_w * 3);
-    for (int y = 0; y < src.h; ++y) {
+    // 按目标输出行窗口流式复用水平下采样条带缓存，消除亿级像素图整高 float 中间缓冲（约 384 MB）。
+    auto horiz_row = [&](int y, std::vector<float>& out_row) {
         const uint8_t* srow = src.rgb.data() + static_cast<size_t>(y) * src.w * 3;
-        float* hrow = horiz.data() + static_cast<size_t>(y) * dst_w * 3;
+        out_row.resize(static_cast<size_t>(dst_w) * 3);
         for (int dx = 0; dx < dst_w; ++dx) {
             const Span& sp = hspans[static_cast<size_t>(dx)];
             const float* wptr = hweights.data() + sp.offset;
@@ -649,26 +650,32 @@ static RgbImage resize_rgb_area(const RgbImage& src, int dst_w, int dst_h) {
                 g += p[1] * w;
                 b += p[2] * w;
             }
-            float* out = hrow + static_cast<size_t>(dx) * 3;
+            float* out = out_row.data() + static_cast<size_t>(dx) * 3;
             out[0] = r;
             out[1] = g;
             out[2] = b;
         }
-    }
+    };
 
     RgbImage dst;
     dst.w = dst_w;
     dst.h = dst_h;
     dst.rgb.resize(static_cast<size_t>(dst_w) * dst_h * 3);
     std::vector<float> acc(static_cast<size_t>(dst_w) * 3);
+    std::vector<float> hrow_buf;
+    int cached_y = -1;
     for (int dy = 0; dy < dst_h; ++dy) {
         const Span& sp = vspans[static_cast<size_t>(dy)];
         const float* wptr = vweights.data() + sp.offset;
         std::fill(acc.begin(), acc.end(), 0.0f);
         for (int k = 0; k < sp.count; ++k) {
+            const int sy = sp.start + k;
+            if (sy != cached_y) {
+                horiz_row(sy, hrow_buf);
+                cached_y = sy;
+            }
             const float w = wptr[k];
-            const float* hrow = horiz.data() + static_cast<size_t>(sp.start + k) * dst_w * 3;
-            for (size_t c = 0; c < acc.size(); ++c) acc[c] += hrow[c] * w;
+            for (size_t c = 0; c < acc.size(); ++c) acc[c] += hrow_buf[c] * w;
         }
         uint8_t* drow = dst.rgb.data() + static_cast<size_t>(dy) * dst_w * 3;
         for (size_t c = 0; c < acc.size(); ++c) {
@@ -1047,9 +1054,89 @@ std::vector<uint8_t> strip_image_metadata_bytes(const std::vector<uint8_t>& in, 
             while (pos < in.size() && in[pos] == 0xFF) ++pos;
             if (pos >= in.size()) return in;
             const uint8_t marker = in[pos++];
-            // SOS 或 EOI：剩余熵编码图像数据原样拷贝
-            if (marker == 0xDA || marker == 0xD9) {
-                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(marker_start), in.end());
+            // EOI：立即结束并丢弃后续隐藏尾数据
+            if (marker == 0xD9) {
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(marker_start),
+                           in.begin() + static_cast<std::ptrdiff_t>(pos));
+                return out;
+            }
+            // SOS：按结构化段解析（跳过 SOS 头与后续渐进扫描间的 DHT/DQT/DRI/APPn），仅在真实 EOI 处截断
+            if (marker == 0xDA) {
+                if (pos + 2 > in.size()) return in;
+                const size_t sos_len = (static_cast<size_t>(in[pos]) << 8) | in[pos + 1];
+                if (sos_len < 2 || pos + sos_len > in.size()) return in;
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(marker_start),
+                           in.begin() + static_cast<std::ptrdiff_t>(pos + sos_len));
+                pos += sos_len;
+                bool in_scan = true;
+                while (pos < in.size()) {
+                    if (in_scan) {
+                        if (in[pos] != 0xFF) {
+                            out.push_back(in[pos++]);
+                            continue;
+                        }
+                        if (pos + 1 >= in.size()) return in;
+                        if (in[pos + 1] == 0x00) {
+                            out.push_back(0xFF);
+                            out.push_back(0x00);
+                            pos += 2;
+                            continue;
+                        }
+                        const size_t m_start = pos;
+                        while (pos < in.size() && in[pos] == 0xFF) ++pos;
+                        if (pos >= in.size()) return in;
+                        const uint8_t m = in[pos++];
+                        if (m >= 0xD0 && m <= 0xD7) {
+                            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(m_start),
+                                       in.begin() + static_cast<std::ptrdiff_t>(pos));
+                            continue;
+                        }
+                        if (m == 0xD9) {
+                            out.push_back(0xFF);
+                            out.push_back(0xD9);
+                            return out;
+                        }
+                        if (m == 0x01) {
+                            out.push_back(0xFF);
+                            out.push_back(0x01);
+                            continue;
+                        }
+                        if (pos + 2 > in.size()) return in;
+                        const size_t slen = (static_cast<size_t>(in[pos]) << 8) | in[pos + 1];
+                        if (slen < 2 || pos + slen > in.size()) return in;
+                        if (m != 0xE1 && m != 0xED && m != 0xFE) {
+                            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(m_start),
+                                       in.begin() + static_cast<std::ptrdiff_t>(pos + slen));
+                        }
+                        pos += slen;
+                        in_scan = (m == 0xDA);
+                    } else {
+                        if (in[pos] != 0xFF) return in;
+                        const size_t m_start = pos;
+                        while (pos < in.size() && in[pos] == 0xFF) ++pos;
+                        if (pos >= in.size()) return in;
+                        const uint8_t m = in[pos++];
+                        if (m == 0xD9) {
+                            out.push_back(0xFF);
+                            out.push_back(0xD9);
+                            return out;
+                        }
+                        if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+                            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(m_start),
+                                       in.begin() + static_cast<std::ptrdiff_t>(pos));
+                            continue;
+                        }
+                        if (pos + 2 > in.size()) return in;
+                        const size_t slen = (static_cast<size_t>(in[pos]) << 8) | in[pos + 1];
+                        if (slen < 2 || pos + slen > in.size()) return in;
+                        if (m != 0xE1 && m != 0xED && m != 0xFE) {
+                            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(m_start),
+                                       in.begin() + static_cast<std::ptrdiff_t>(pos + slen));
+                        }
+                        pos += slen;
+                        if (m == 0xDA) in_scan = true;
+                    }
+                }
                 return out;
             }
             if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
@@ -1095,6 +1182,51 @@ std::vector<uint8_t> strip_image_metadata_bytes(const std::vector<uint8_t>& in, 
             if (std::memcmp(type, "IEND", 4) == 0) return out;
         }
         return in;
+    }
+    if (mime == "image/webp" && in.size() >= 12 &&
+        std::memcmp(in.data(), "RIFF", 4) == 0 && std::memcmp(in.data() + 8, "WEBP", 4) == 0) {
+        const uint32_t declared_riff = static_cast<uint32_t>(in[4]) |
+                                       (static_cast<uint32_t>(in[5]) << 8) |
+                                       (static_cast<uint32_t>(in[6]) << 16) |
+                                       (static_cast<uint32_t>(in[7]) << 24);
+        if (declared_riff < 4) return in;
+        const size_t parse_end = std::min(in.size(), 8 + static_cast<size_t>(declared_riff));
+        std::vector<uint8_t> out;
+        out.reserve(parse_end);
+        out.insert(out.end(), in.begin(), in.begin() + 12);
+        size_t pos = 12;
+        bool stripped = (in.size() > parse_end);
+        while (pos + 8 <= parse_end) {
+            const uint32_t chunk_len = static_cast<uint32_t>(in[pos + 4]) |
+                                       (static_cast<uint32_t>(in[pos + 5]) << 8) |
+                                       (static_cast<uint32_t>(in[pos + 6]) << 16) |
+                                       (static_cast<uint32_t>(in[pos + 7]) << 24);
+            const size_t pad = (chunk_len & 1u) ? 1u : 0u;
+            if (static_cast<size_t>(chunk_len) > parse_end - pos - 8 ||
+                pad > parse_end - pos - 8 - chunk_len) {
+                return in;
+            }
+            const char* fourcc = reinterpret_cast<const char*>(in.data() + pos);
+            const size_t total = 8 + static_cast<size_t>(chunk_len) + pad;
+            if (std::memcmp(fourcc, "EXIF", 4) == 0 || std::memcmp(fourcc, "XMP ", 4) == 0) {
+                stripped = true;
+            } else {
+                const size_t start_off = out.size();
+                out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(pos),
+                           in.begin() + static_cast<std::ptrdiff_t>(pos + total));
+                if (std::memcmp(fourcc, "VP8X", 4) == 0 && chunk_len >= 10) {
+                    out[start_off + 8] &= static_cast<uint8_t>(~(0x04u | 0x08u));
+                }
+            }
+            pos += total;
+        }
+        if (!stripped) return in;
+        const uint32_t riff_size = static_cast<uint32_t>(out.size() - 8);
+        out[4] = static_cast<uint8_t>(riff_size & 0xFFu);
+        out[5] = static_cast<uint8_t>((riff_size >> 8) & 0xFFu);
+        out[6] = static_cast<uint8_t>((riff_size >> 16) & 0xFFu);
+        out[7] = static_cast<uint8_t>((riff_size >> 24) & 0xFFu);
+        return out;
     }
     return in;
 }

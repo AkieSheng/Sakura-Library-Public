@@ -26,6 +26,7 @@ bool verify_password(const std::string& password,
 
 // 随机口令与随机 ID（CSPRNG）
 std::string generate_password(size_t length = 16);
+uint32_t random_u32();
 std::string random_hex(size_t num_bytes = 16);
 std::string random_base64url(size_t num_bytes = 24);
 

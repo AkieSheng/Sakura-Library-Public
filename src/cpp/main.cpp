@@ -108,6 +108,7 @@ int main(int argc, char** argv) try {
     fs::path web_root = sakura::path_from_utf8(env_or("SAKURA_WEB_ROOT", ""));
     bool geo_block = env_or("SAKURA_GEO_BLOCK", "1") != "0";
     bool require_cf = env_or("SAKURA_REQUIRE_CF", "0") == "1";
+    std::string origin_secret = env_or("SAKURA_ORIGIN_SECRET", "");
 
     bool index_only = false;
     bool prewarm_thumbs = false;
@@ -248,6 +249,11 @@ int main(int argc, char** argv) try {
     }
 
     if (prewarm_thumbs) {
+        DataDirLock data_lock;
+        if (!data_lock.acquire(paths.data_dir)) {
+            std::cerr << "[sakura] 无法获取数据目录独占锁 data/.server.lock，可能已有另一个实例正在运行\n";
+            return 1;
+        }
         sakura::core::Store store(paths);
         store.init();
         store.reindex(false);
@@ -296,10 +302,14 @@ int main(int argc, char** argv) try {
     std::cout << "[sakura-cpp] Indexed " << scan.total << " images in " << scan.seconds << "s\n";
 
     if (index_only) return 0;
+    if (require_cf && !sakura::http::is_loopback_ip_strict(host) && origin_secret.empty()) {
+        std::cerr << "[sakura] 警告：已启用 SAKURA_REQUIRE_CF=1 且绑定非回环地址，但未设置 SAKURA_ORIGIN_SECRET；建议配置共享源站密钥头防直连伪造 CF-Ray\n";
+    }
     sakura::api::Router router(store);
     sakura::http::Server server(host, port);
     server.set_geo_block_cn_hk_mo_tw(geo_block);
     server.set_require_cloudflare(require_cf);
+    server.set_origin_secret(std::move(origin_secret));
     server.set_handler([&](const sakura::http::Request& req, sakura::http::Response& resp) {
         router.dispatch(req, resp);
     });

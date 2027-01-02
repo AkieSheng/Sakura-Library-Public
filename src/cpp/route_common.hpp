@@ -35,7 +35,7 @@ inline std::string sanitize_filename(const std::string& raw) {
         }
     }
     while (!out.empty() && (out.front() == '.' || out.front() == ' ')) out.erase(out.begin());
-    while (!out.empty() && out.back() == ' ') out.pop_back();
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
     if (out.size() > 180) {
         std::string ext;
         const auto dot = out.rfind('.');
@@ -51,7 +51,17 @@ inline std::string sanitize_filename(const std::string& raw) {
         }
         out += ext;
     }
-    return out.empty() ? ("upload_" + crypto::random_hex(4) + ".jpg") : out;
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
+    if (out.empty()) return "upload_" + crypto::random_hex(4) + ".jpg";
+    // 拦截 Windows 保留设备名（含带多点形式如 CON.art.jpg）。
+    std::string first_seg = core::to_lower_ascii(out.substr(0, out.find('.')));
+    while (!first_seg.empty() && first_seg.back() == ' ') first_seg.pop_back();
+    const bool is_win_reserved =
+        first_seg == "con" || first_seg == "prn" || first_seg == "aux" || first_seg == "nul" ||
+        ((first_seg.size() == 4) &&
+         (first_seg.starts_with("com") || first_seg.starts_with("lpt")) &&
+         first_seg[3] >= '1' && first_seg[3] <= '9');
+    return is_win_reserved ? ("_" + out) : out;
 }
 
 inline int64_t unix_now() {
@@ -72,10 +82,19 @@ inline std::string unix_to_utc_iso(int64_t sec) {
     return std::string(buf, std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm));
 }
 
+inline bool is_trusted_proxy_peer(const http::Request& req) {
+    return req.proxy_trusted || http::is_loopback_ip_strict(req.remote_ip);
+}
+
 inline bool is_https_request(const http::Request& req) {
+    if (!is_trusted_proxy_peer(req)) return false;
     std::string xfp = core::to_lower_ascii(req.header("x-forwarded-proto"));
     if (xfp == "https") return true;
     return req.header("cf-visitor").find("https") != std::string::npos;
+}
+
+inline std::string trusted_cf_country(const http::Request& req) {
+    return is_trusted_proxy_peer(req) ? req.header("cf-ipcountry") : std::string{};
 }
 
 inline std::string make_cookie(const std::string& name, const std::string& val, int max_age_sec, bool secure = false) {
@@ -150,7 +169,7 @@ inline bool fail_json(http::Response& resp, int code, const std::string& msg, bo
 }
 
 inline bool is_direct_loopback(const http::Request& req) {
-    return sakura::util::is_loopback_ip(req.remote_ip) &&
+    return http::is_loopback_ip_strict(req.remote_ip) &&
            req.header("cf-ray").empty() &&
            req.header("forwarded").empty() &&
            req.header("x-forwarded-for").empty() &&
@@ -166,13 +185,16 @@ inline std::string effective_user_signing_key(const core::AdminAccount& admin) {
 }
 
 inline std::string resolved_client_ip(const http::Request& req) {
-    if (!sakura::util::is_loopback_ip(req.remote_ip)) return req.remote_ip;
-    auto cf_ip = req.header("cf-connecting-ip");
-    if (!cf_ip.empty()) return cf_ip;
+    if (!is_trusted_proxy_peer(req)) return req.remote_ip;
+    auto cf_ip = sakura::util::trim(req.header("cf-connecting-ip"));
+    if (!cf_ip.empty() && http::is_valid_ip_literal(cf_ip)) return cf_ip;
     auto xff = req.header("x-forwarded-for");
     if (!xff.empty()) {
-        auto first = sakura::util::trim(std::string_view(xff).substr(0, xff.find(',')));
-        if (!first.empty()) return first;
+        // 取可信本机反代追加的最右一跳并校验 IP 语法，防止客户端伪造左侧 X-Forwarded-For。
+        const auto last_comma = xff.rfind(',');
+        auto rightmost = sakura::util::trim(
+            last_comma == std::string::npos ? std::string_view(xff) : std::string_view(xff).substr(last_comma + 1));
+        if (!rightmost.empty() && http::is_valid_ip_literal(rightmost)) return rightmost;
     }
     return req.remote_ip;
 }

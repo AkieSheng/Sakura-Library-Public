@@ -76,7 +76,7 @@ struct SiteSettings {
     bool allow_video = false;
     bool show_filenames = false;
     bool hero_enabled = true;
-    std::string version = "v1.6";
+    std::string version = "v1.7.0";
     std::string tag_rules;
     std::string guide;
     std::string upload_rules;
@@ -208,6 +208,20 @@ struct PermissionApplication {
     std::string reject_reason;
 };
 
+struct UsersSnapshot {
+    uint64_t version = 0;
+    std::vector<UserAccount> users;
+    std::vector<uint8_t> data_key;
+};
+
+struct ReviewsSnapshot {
+    uint64_t version = 0;
+    std::vector<UploadSubmission> uploads;
+    std::vector<TagSuggestion> suggestions;
+    std::vector<DeletionSuggestion> deletions;
+    std::vector<PermissionApplication> permissions;
+};
+
 struct ScanResult {
     int total = 0;
     int added = 0;
@@ -255,6 +269,8 @@ struct TagVocabEntry {
 struct TagBatchItem {
     std::string image_id;
     std::vector<std::string> added, removed;
+    std::optional<bool> visible_before;
+    std::optional<bool> visible_after;
 };
 
 struct TagBatchRecord {
@@ -432,7 +448,11 @@ public:
     void save_settings_locked();
     void save_admin_locked();
     void save_users_locked(bool rebuild_likes = false);
+    UsersSnapshot snapshot_users_locked(bool rebuild_likes = false);
+    void flush_users_snapshot(const UsersSnapshot& snapshot);
     void save_reviews_locked();
+    ReviewsSnapshot snapshot_reviews_locked();
+    void flush_reviews_snapshot(const ReviewsSnapshot& snapshot);
     void save_backgrounds_locked();
     void save_index_options_locked();
     void append_move_log_locked(const json& entry);
@@ -512,6 +532,12 @@ private:
     std::unordered_map<std::string, std::string> image_id_aliases_;
     std::unordered_map<std::string, std::string> source_path_aliases_;
     std::vector<uint8_t> data_key_;
+    uint64_t users_version_ = 0;
+    uint64_t reviews_version_ = 0;
+    std::mutex users_io_mtx_;
+    uint64_t users_flushed_version_ = 0;
+    std::mutex reviews_io_mtx_;
+    uint64_t reviews_flushed_version_ = 0;
 };
 
 } // namespace sakura::core

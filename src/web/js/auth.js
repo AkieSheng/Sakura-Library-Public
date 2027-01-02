@@ -53,13 +53,21 @@
 
   // ---- 会话 ----
 
+  let sessionReqSeq = 0;
+
   async function refreshSession() {
-    let s = { authenticated: false, isAdmin: false };
+    const reqSeq = ++sessionReqSeq;
+    let s;
     try {
       s = await API.userSession();
     } catch (err) {
+      if (reqSeq !== sessionReqSeq) return state.authenticated;
       toast(err?.message || t('api.requestFailedStatus', { status: err?.status || 0 }), 'err');
+      // 瞬态网络/5xx 故障不覆盖既有身份态，避免误触发管理退出或清空邮箱绑定流程。
+      return state.authenticated;
     }
+    if (reqSeq !== sessionReqSeq) return state.authenticated;
+    if (!s || typeof s !== 'object') s = { authenticated: false, isAdmin: false };
     state.authenticated = !!s.authenticated;
     state.isAdmin = !!s.isAdmin;
     state.user = s.user || null;
@@ -83,6 +91,7 @@
     document.dispatchEvent(new CustomEvent('user:changed', {
       detail: {
         authenticated: state.authenticated, isAdmin: state.isAdmin, canBrowse: canBrowse(), user: state.user,
+        ratingUnlocked: state.ratingUnlocked, ratingTags: state.ratingTags.slice(),
         reviewActive: state.reviewActive.slice(), reviewRulesPending: state.reviewRulesPending,
       },
     }));
@@ -172,10 +181,12 @@
 
   function stopEmailPoll(purpose) {
     const f = emailFlows[purpose];
-    if (f && f.timer) {
+    if (!f) return;
+    if (f.timer) {
       clearInterval(f.timer);
       f.timer = null;
     }
+    f.polling = false;
   }
 
   function stopAllEmailPolls() {
@@ -249,9 +260,11 @@
             if (!flow.challengeId) stopEmailPoll(cfg.purpose);
             return;
           }
+          const cid = flow.challengeId;
           flow.polling = true;
           try {
-            const st = await API.emailVerifyStatus(flow.challengeId);
+            const st = await API.emailVerifyStatus(cid);
+            if (flow.challengeId !== cid) return;
             if (st.verified) {
               flow.verified = true;
               stopEmailPoll(cfg.purpose);
@@ -270,7 +283,7 @@
             }
           } catch (_) { /* 静默重试下一次轮询 */ }
           finally {
-            flow.polling = false;
+            if (flow.challengeId === cid) flow.polling = false;
           }
         };
         flow.pollNow = pollOnce;
@@ -732,12 +745,10 @@
       event.stopPropagation();
       event.preventDefault();
 
-      if (!state.authenticated) {
-        // 管理员会话也要说清原因：他不是「没登录」，而是「登录的身份不能点赞」。
-        openAuth(
-          t(state.isAdmin ? 'auth.likeUserAccountRequired' : 'auth.likeLoginRequired'),
-          () => { btn.click(); },
-        );
+      if (!ensureAuthenticated(
+        t(state.isAdmin ? 'auth.likeUserAccountRequired' : 'auth.likeLoginRequired'),
+        () => { btn.click(); },
+      )) {
         return;
       }
 
@@ -770,6 +781,12 @@
     return btn;
   }
 
+  function ensureAuthenticated(reason, afterLogin) {
+    if (state.authenticated) return true;
+    openAuth(reason, afterLogin);
+    return false;
+  }
+
   const Auth = {
     state,
     ready,
@@ -781,6 +798,7 @@
     get bio() { return state.bio; },
     openAuth,
     closeAuth,
+    ensureAuthenticated,
     likeButton,
     get authenticated() { return state.authenticated; },
     get isAdmin() { return state.isAdmin; },

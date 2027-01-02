@@ -131,7 +131,7 @@
   }
 
   async function showRules() {
-    if (!window.Auth?.authenticated) { Auth.requireLogin(t('contribute.rulesLoginRequired')); return; }
+    if (!window.Auth?.ensureAuthenticated(t('contribute.rulesLoginRequired'))) return;
     open('reviewRulesModal');
     // 读取期间按钮先锁着并说明原因；正文渲染出来之后才挂阅读闸门（那时才有内容高度可判）
     setAckWaiting(t('common.loading'));
@@ -167,7 +167,7 @@
   // ------------------------------------------------------------ 申请审核权
 
   async function showApplication() {
-    if (!window.Auth?.authenticated) { Auth.requireLogin(t('contribute.permLoginRequired')); return; }
+    if (!window.Auth?.ensureAuthenticated(t('contribute.permLoginRequired'))) return;
     open('reviewPermissionModal');
     try {
       const data = await API.reviewPermission();
@@ -258,7 +258,7 @@
   }
 
   async function showModeration() {
-    if (!window.Auth?.authenticated) { Auth.requireLogin(t('contribute.modLoginRequired')); return; }
+    if (!window.Auth?.ensureAuthenticated(t('contribute.modLoginRequired'))) return;
     if (!Auth.reviewActive.length) {
       UI.toast(t(window.Auth?.reviewRulesPending ? 'review.rulesPending' : 'review.noPermission'), 'err');
       if (window.Auth?.reviewRulesPending) showRules();

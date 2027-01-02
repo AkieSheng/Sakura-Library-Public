@@ -9,6 +9,7 @@
   const tr = (key, params, fallback) => { const v = t(key, params); return !v || v === key ? fallback : v; };
   const toast = (m, k) => UI.toast(m, k);
   let similarTimer = null;
+  let pwRedirectTimer = null;
   let siteSession = 0;
   let reconcileBusy = false;
   let duplicateCleanup = false;
@@ -393,7 +394,11 @@
         ok.textContent = t('admin.passwordUpdated');
         $('pwCurrent').value = $('pwNew').value = $('pwConfirm').value = '';
         toast(t('admin.passwordUpdatedToast'), 'ok');
-        setTimeout(onPasswordChanged, 1200);
+        clearTimeout(pwRedirectTimer);
+        pwRedirectTimer = setTimeout(() => {
+          pwRedirectTimer = null;
+          onPasswordChanged();
+        }, 1200);
       } catch (ex) {
         err.textContent = ex.message;
       }
@@ -797,6 +802,7 @@
 
   function startScanWatch() {
     stopScanWatch();
+    if (!state.logged) return;
     let timer = null;
     const tick = async () => {
       try {
@@ -1181,9 +1187,19 @@
 
     clear() {
       ++siteSession;
+      clearTimeout(pwRedirectTimer);
+      pwRedirectTimer = null;
       stopSimilarPoll();
       reconcileBusy = false;
       duplicateCleanup = false;
+      userState.rows = [];
+      userState.filter = '';
+      userState.meta = null;
+      userState.loaded = false;
+      const userOk = $('userAdminOk');
+      if (userOk) userOk.textContent = '';
+      const userErr = $('userAdminError');
+      if (userErr) userErr.textContent = '';
       const similarBox = $('similarBox');
       if (similarBox) similarBox.textContent = '';
       const similarButton = $('btnSimilarScan');

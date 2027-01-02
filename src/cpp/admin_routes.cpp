@@ -155,7 +155,13 @@ fs::path trash_index(const Store& store) {
 
 json load_trash(const Store& store) {
     json entries = json::array();
-    if (std::ifstream input(trash_index(store), std::ios::binary); input) {
+    const auto index_path = trash_index(store);
+    std::error_code exists_ec;
+    const bool has_index = fs::exists(index_path, exists_ec);
+    if (exists_ec) throw std::runtime_error("回收站索引无法读取");
+    if (has_index) {
+        std::ifstream input(index_path, std::ios::binary);
+        if (!input) throw std::runtime_error("回收站索引无法读取");
         auto list = json::parse(input, nullptr, false);
         if (!list.is_array()) throw std::runtime_error("回收站索引无法读取");
         for (auto entry : list) {
@@ -169,9 +175,14 @@ json load_trash(const Store& store) {
         }
     }
     // 早期 C++ 版本只移动文件，没有写 trash.json。
-    for (const auto& file : fs::directory_iterator(store.paths().trash_dir)) {
+    std::error_code dir_ec;
+    for (auto it = fs::directory_iterator(store.paths().trash_dir, fs::directory_options::skip_permission_denied, dir_ec);
+         !dir_ec && it != fs::directory_iterator(); it.increment(dir_ec)) {
+        const auto& file = *it;
         auto name = utf8_path(file.path().filename());
-        if (!fs::is_regular_file(file.symlink_status()) || !img::is_supported_image_ext(name)) continue;
+        std::error_code st_ec;
+        const auto status = file.symlink_status(st_ec);
+        if (st_ec || !fs::is_regular_file(status) || !img::is_supported_image_ext(name)) continue;
         if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
             return string_field(entry, "trashName") == name;
         })) continue;
@@ -180,8 +191,10 @@ json load_trash(const Store& store) {
         if (underscore != std::string::npos && underscore == 10 &&
             name.substr(0, underscore).find_first_not_of("0123456789") == std::string::npos)
             filename = name.substr(underscore + 1);
+        std::error_code sz_ec;
+        const auto fsize = file.file_size(sz_ec);
         entries.push_back({{"trashName", name}, {"originalPath", filename}, {"fileName", filename},
-                           {"size", file.file_size()}, {"deletedUtc", ""}});
+                           {"size", sz_ec ? 0 : fsize}, {"deletedUtc", ""}});
     }
     return entries;
 }
@@ -219,13 +232,21 @@ bool move_image_locked(Store& store, ImageItem& item, const std::string& target_
         const auto target = source.parent_path() == dir ? source : available(dir / source.filename());
         if (source != target) move_without_overwrite(source, target);
         const auto previous_tags = core::folder_tags(item.folder);
+        std::unordered_set<std::string> prev_keys;
+        for (const auto& pt : previous_tags) prev_keys.insert(core::to_lower_ascii(pt));
         std::erase_if(item.tags, [&](const auto& tag) {
-            return std::find(previous_tags.begin(), previous_tags.end(), tag) != previous_tags.end();
+            return prev_keys.contains(core::to_lower_ascii(tag));
         });
         set_path(item, store, target);
         item.extra_folders = unique_extra_folders(std::move(item.extra_folders), item.folder);
-        for (const auto& tag : store.folder_tags_for_locked(item.folder)) add_tag(item.tags, tag);
-        for (const auto& tag : extra_tags) add_tag(item.tags, tag);
+        std::vector<std::string> to_add = store.folder_tags_for_locked(item.folder);
+        to_add.insert(to_add.end(), extra_tags.begin(), extra_tags.end());
+        for (const auto& tag : store.expand_implies_locked(to_add)) {
+            add_tag(item.tags, store.canonicalize_tag_locked(tag));
+        }
+        std::sort(item.tags.begin(), item.tags.end(), [](const auto& a, const auto& b) {
+            return core::to_lower_ascii(a) < core::to_lower_ascii(b);
+        });
         log_out.update({{"to", item.path}, {"fileName", item.file_name()},
                         {"renamed", source.filename() != target.filename()}, {"tagsAfter", item.tags}});
         return true;
@@ -235,15 +256,6 @@ bool move_image_locked(Store& store, ImageItem& item, const std::string& target_
         return false;
     }
 }
-
-struct PreparedUpload {
-    std::string folder;
-    std::string name;
-    fs::path import_src;
-    TemporaryFile opt_cleanup;
-    ImageItem item;
-    std::string error;
-};
 
 PreparedUpload prepare_staged_upload(const fs::path& staged, const std::string& wanted_folder,
                                      const std::string& filename) {
@@ -261,15 +273,23 @@ PreparedUpload prepare_staged_upload(const fs::path& staged, const std::string& 
             std::error_code sz_ec;
             const auto sz = fs::file_size(staged, sz_ec);
             if (!sz_ec && sz >= 262144) {
-                auto opt = img::optimize_storage_image(utf8_path(staged), 88, false, 15, false);
-                if (opt.applied && !opt.final_path.empty()) {
-                    import_src = path_from_utf8(opt.final_path);
-                    if (import_src != staged) out.opt_cleanup.path = import_src;
-                    const auto new_ext = utf8_path(import_src.extension());
-                    if (!new_ext.empty() && utf8_path(path_from_utf8(name).extension()) != new_ext) {
-                        auto p = path_from_utf8(name);
-                        p.replace_extension(import_src.extension());
-                        name = utf8_path(p);
+                // 在独立私有副本上执行存储优化，避免锁外就地修改或删除共享 review-uploads 文件。
+                const auto ext = utf8_path(staged.extension());
+                const fs::path priv_copy = staged.parent_path() / (".opt-" + crypto::random_hex(8) + ext);
+                std::error_code cp_ec;
+                fs::copy_file(staged, priv_copy, fs::copy_options::overwrite_existing, cp_ec);
+                if (!cp_ec) {
+                    out.opt_cleanup.path = priv_copy;
+                    auto opt = img::optimize_storage_image(utf8_path(priv_copy), 88, false, 15, false);
+                    if (opt.applied && !opt.final_path.empty()) {
+                        import_src = path_from_utf8(opt.final_path);
+                        out.opt_cleanup.path = import_src;
+                        const auto new_ext = utf8_path(import_src.extension());
+                        if (!new_ext.empty() && utf8_path(path_from_utf8(name).extension()) != new_ext) {
+                            auto p = path_from_utf8(name);
+                            p.replace_extension(import_src.extension());
+                            name = utf8_path(p);
+                        }
                     }
                 }
             }
@@ -312,6 +332,7 @@ std::optional<ImageItem> commit_prepared_upload_locked(
             return core::to_lower_ascii(a) < core::to_lower_ascii(b);
         });
         bool removed_old = false;
+        std::unordered_set<std::string> overwritten_ids;
         if (overwrite && fs::exists(status)) {
             // 验证完成后才替换旧文件。临时文件与目标在同一卷。
             TemporaryFile temp{dir / (".upload-" + crypto::random_hex(12) + ".tmp")};
@@ -319,13 +340,25 @@ std::optional<ImageItem> commit_prepared_upload_locked(
             std::error_code replace_error;
             if (!sakura::util::replace_file_atomic(temp.path, target, replace_error))
                 throw std::runtime_error("文件操作失败");
+            for (const auto& old : store.images_) {
+                if (old.path == item.path) overwritten_ids.insert(old.id);
+            }
             removed_old = std::erase_if(store.images_, [&](const auto& old) { return old.path == item.path; }) > 0;
         } else {
             fs::copy_file(prepared.import_src, target);
         }
         store.images_.push_back(item);
+        if (!overwritten_ids.empty()) {
+            store.rebuild_index_map_locked();
+            store.prune_phash_groups_locked(overwritten_ids);
+            auto stale = [&](const auto& entry) { return overwritten_ids.contains(entry.image_id); };
+            if (std::erase_if(store.suggestions_, stale) + std::erase_if(store.deletions_, stale) > 0) {
+                store.save_reviews_locked();
+            }
+        }
         if (!defer_save) {
             library_changed(store);
+            if (!overwritten_ids.empty()) store.prune_orphan_likes_locked();
         } else if (removed_old) {
             store.rebuild_index_map_locked();
         } else {
@@ -354,7 +387,7 @@ struct TrashBatchItemResult {
 };
 
 std::vector<TrashBatchItemResult> trash_images_batch_locked(
-    Store& store, const std::vector<std::string>& raw_paths, bool prune_reviews) {
+    Store& store, const std::vector<std::string>& raw_paths, bool prune_reviews, bool prune_likes = true) {
     struct PendingTrash {
         std::string relative;
         std::string id;
@@ -400,6 +433,12 @@ std::vector<TrashBatchItemResult> trash_images_batch_locked(
                 entry["tags"] = im.tags;
                 entry["visible"] = im.visible;
                 entry["addedUtc"] = im.added_utc;
+                if (!im.source_url.empty()) entry["sourceUrl"] = im.source_url;
+                if (!im.pixiv_id.empty()) entry["pixivId"] = im.pixiv_id;
+                if (!im.danbooru_id.empty()) entry["danbooruId"] = im.danbooru_id;
+                if (!im.artist.empty()) entry["artist"] = im.artist;
+                if (!im.extra_folders.empty()) entry["extraFolders"] = im.extra_folders;
+                if (!im.autotag_checked_utc.empty()) entry["autotagCheckedUtc"] = im.autotag_checked_utc;
             }
             entries.push_back(std::move(entry));
             pending.push_back(std::move(job));
@@ -438,7 +477,7 @@ std::vector<TrashBatchItemResult> trash_images_batch_locked(
         std::erase_if(store.images_, [&](const auto& item) { return removed_paths.contains(item.path); });
         store.prune_phash_groups_locked(removed_ids);
         library_changed(store);
-        store.prune_orphan_likes_locked();
+        if (prune_likes) store.prune_orphan_likes_locked();
     }
     if (prune_reviews && !removed_ids.empty()) {
         auto stale = [&](const auto& entry) { return removed_ids.contains(entry.image_id); };
@@ -782,13 +821,15 @@ bool rename_merge_folders(Store& store, Response& resp, const json& body) {
     if (core::to_lower_ascii(*to).starts_with(core::to_lower_ascii(*from) + "/"))
         return fail(resp, 400, "不能将目录合并到自身的子目录中");
 
-    const auto prefix = *from + "/";
+    const auto from_low = core::to_lower_ascii(*from);
+    const auto prefix_low = from_low + "/";
     const auto matches = [&](const std::string& folder) {
-        return folder == *from || folder.starts_with(prefix);
+        const auto cur = core::to_lower_ascii(folder);
+        return cur == from_low || cur.starts_with(prefix_low);
     };
     const auto target_for = [&](const std::string& folder) {
-        if (folder == *from) return *to;
-        return normalize_target_folder(*to + "/" + folder.substr(prefix.size())).value_or(*to);
+        if (core::to_lower_ascii(folder) == from_low) return *to;
+        return normalize_target_folder(*to + "/" + folder.substr(prefix_low.size())).value_or(*to);
     };
     std::vector<ImageItem*> matched;
     for (auto& item : store.images_) {
@@ -862,8 +903,23 @@ bool rename_merge_folders(Store& store, Response& resp, const json& body) {
             next_locks.push_back(std::move(lock));
         }
     }
-    if (locks_changed) {
-        store.folder_locks_ = std::move(next_locks);
+    bool series_changed = false;
+    std::vector<std::string> next_series;
+    std::unordered_set<std::string> seen_series;
+    for (auto sf : store.series_folders_) {
+        if (matches_lock(sf)) {
+            const auto fl = core::to_lower_ascii(sf);
+            sf = (fl == from_l)
+                ? *to
+                : normalize_target_folder(*to + "/" + sf.substr(from_prefix_l.size())).value_or(*to);
+            series_changed = true;
+        }
+        if (seen_series.insert(core::to_lower_ascii(sf)).second) next_series.push_back(std::move(sf));
+        else series_changed = true;
+    }
+    if (locks_changed || series_changed) {
+        if (locks_changed) store.folder_locks_ = std::move(next_locks);
+        if (series_changed) store.series_folders_ = std::move(next_series);
         store.save_index_options_locked();
     }
     if (!logs.empty()) store.append_move_logs_locked(logs);
@@ -1081,7 +1137,10 @@ bool upload_images(Store& store, const Request& req, Response& resp) {
             }
             results.push_back(result);
         }
-        if (added > 0) library_changed(store);
+        if (added > 0) {
+            library_changed(store);
+            store.prune_orphan_likes_locked();
+        }
     }
     return reply_json(resp, {{"ok", failed == 0}, {"added", added}, {"skipped", skipped}, {"failed", failed},
                         {"folder", *folder}, {"tags", tags}, {"reviewed", false}, {"total", files.size()},
@@ -1133,17 +1192,25 @@ bool trash(Store& store, Response& resp, const std::string& operation, const jso
         uintmax_t bytes = 0;
         int removed = 0;
         json remaining = json::array();
+        json failures = json::array();
         for (const auto& entry : entries) {
             std::error_code error;
-            auto path = store.paths().trash_dir / path_from_utf8(string_field(entry, "trashName"));
+            const auto name = string_field(entry, "trashName");
+            auto path = store.paths().trash_dir / path_from_utf8(name);
             auto size = fs::file_size(path, error);
             if (!error && fs::remove(path, error)) {
                 bytes += size;
                 ++removed;
-            } else remaining.push_back(entry);
+            } else {
+                const std::string err_msg = error ? error.message() : "无法删除回收站文件";
+                sakura::util::log_error("trash-empty", name + ": " + err_msg);
+                failures.push_back({{"trashName", name}, {"error", err_msg}});
+                remaining.push_back(entry);
+            }
         }
         save_trash(store, remaining);
-        return reply_json(resp, {{"ok", remaining.empty()}, {"removed", removed}, {"bytes", bytes}, {"failed", remaining.size()}});
+        return reply_json(resp, {{"ok", remaining.empty()}, {"removed", removed}, {"bytes", bytes},
+                                 {"failed", remaining.size()}, {"failures", failures}});
     }
     auto names = strings(body, "names", 2000);
     if (names.empty()) return fail(resp, 400, "没有指定要恢复的条目");
@@ -1163,18 +1230,29 @@ bool trash(Store& store, Response& resp, const std::string& operation, const jso
             if (relative.empty()) relative = string_field(*entry, "fileName");
             auto destination = available(safe_under(store.paths().source_root, relative));
             auto item = inspect(source);
+            if (store.id_to_idx_.contains(item.id)) {
+                details.push_back({{"name", name}, {"ok", false}, {"error", "图库中已存在相同内容图片"}});
+                continue;
+            }
             set_path(item, store, destination);
             item.tags = store.folder_tags_for_locked(item.folder);
             for (const auto& tag : strings(*entry, "tags")) add_tag(item.tags, store.canonicalize_tag_locked(tag));
+            std::sort(item.tags.begin(), item.tags.end(), [](const auto& a, const auto& b) {
+                return core::to_lower_ascii(a) < core::to_lower_ascii(b);
+            });
             if (auto it = entry->find("visible"); it != entry->end() && it->is_boolean()) item.visible = it->get<bool>();
             auto added = string_field(*entry, "addedUtc");
             if (!added.empty()) item.added_utc = added;
+            item.source_url = string_field(*entry, "sourceUrl");
+            item.pixiv_id = string_field(*entry, "pixivId");
+            item.danbooru_id = string_field(*entry, "danbooruId");
+            item.artist = string_field(*entry, "artist");
+            item.autotag_checked_utc = string_field(*entry, "autotagCheckedUtc");
+            item.extra_folders = unique_extra_folders(strings(*entry, "extraFolders"), item.folder);
             fs::create_directories(destination.parent_path());
             move_without_overwrite(source, destination);
-            if (!store.id_to_idx_.contains(item.id)) {
-                store.images_.push_back(item);
-                store.id_to_idx_[item.id] = store.images_.size() - 1;
-            }
+            store.images_.push_back(item);
+            store.id_to_idx_[item.id] = store.images_.size() - 1;
             entries.erase(entry);
             ++restored;
             details.push_back({{"name", name}, {"ok", true}, {"error", nullptr}});
@@ -1254,12 +1332,31 @@ bool backgrounds(Store& store, const Request& req, Response& resp) {
         auto bg = std::find_if(store.backgrounds_.begin(), store.backgrounds_.end(), [&](const auto& b) { return b.id == id; });
         if (bg == store.backgrounds_.end()) return fail(resp, 404, "背景图不存在");
         auto file = safe_under(store.paths().bg_dir, bg->file_name);
-        if (fs::is_regular_file(fs::symlink_status(file))) fs::remove(file);
+        // 先更新清单并落盘，再删原文件与派生缩略图，防止落盘失败造成悬空引用。
+        const auto removed_bg = *bg;
+        const auto removed_idx = static_cast<std::ptrdiff_t>(bg - store.backgrounds_.begin());
         store.backgrounds_.erase(bg);
-        store.save_backgrounds_locked();
+        try {
+            store.save_backgrounds_locked();
+        } catch (...) {
+            store.backgrounds_.insert(store.backgrounds_.begin() + removed_idx, removed_bg);
+            throw;
+        }
         if (store.settings_.background_id == id) {
             store.settings_.background_id.clear();
             store.save_settings_locked();
+        }
+        std::error_code ec;
+        if (fs::is_regular_file(fs::symlink_status(file, ec))) fs::remove(file, ec);
+        const fs::path bg_thumb_dir = store.paths().thumbs_dir / "_bg";
+        if (fs::is_directory(bg_thumb_dir, ec)) {
+            const std::string prefix = id + "_";
+            for (const auto& child : fs::directory_iterator(bg_thumb_dir, ec)) {
+                if (utf8_path(child.path().filename()).starts_with(prefix)) {
+                    std::error_code rm_ec;
+                    fs::remove(child.path(), rm_ec);
+                }
+            }
         }
         return reply_json(resp, {{"ok", true}});
     }
@@ -1331,15 +1428,49 @@ bool reconcile(Store& store, Response& resp) {
     }
     std::unordered_set<std::string> disk;
     int skipped_folders = 0;
+    json skipped_folder_details = json::array();
     if (fs::exists(root)) {
-        for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
-            auto status = it->symlink_status();
-            if (fs::is_directory(status) && excludes.contains(core::to_lower_ascii(utf8_path(it->path().filename())))) {
-                it.disable_recursion_pending();
+        std::error_code walk_ec;
+        for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, walk_ec);
+             !walk_ec && it != fs::recursive_directory_iterator(); ) {
+            std::error_code st_ec;
+            auto status = it->symlink_status(st_ec);
+            if (st_ec) {
                 ++skipped_folders;
-            }
-            if (fs::is_regular_file(status) && img::is_supported_image_ext(utf8_path(it->path())))
+                if (skipped_folder_details.size() < 50) {
+                    skipped_folder_details.push_back({{"path", utf8_path(it->path().lexically_relative(root))},
+                                                      {"error", st_ec.message()}});
+                }
+                it.disable_recursion_pending();
+            } else if (fs::is_directory(status)) {
+                const auto rel = utf8_path(it->path().lexically_relative(root));
+                if (excludes.contains(core::to_lower_ascii(utf8_path(it->path().filename())))) {
+                    it.disable_recursion_pending();
+                    ++skipped_folders;
+                } else {
+                    std::error_code probe_ec;
+                    (void)fs::directory_iterator(it->path(), probe_ec);
+                    if (probe_ec) {
+                        ++skipped_folders;
+                        if (skipped_folder_details.size() < 50) {
+                            skipped_folder_details.push_back({{"path", rel}, {"error", probe_ec.message()}});
+                        }
+                        sakura::util::log_error("reconcile", "skip unreadable folder " + rel + ": " + probe_ec.message());
+                        it.disable_recursion_pending();
+                    }
+                }
+            } else if (fs::is_regular_file(status) && img::is_supported_image_ext(utf8_path(it->path()))) {
                 disk.insert(utf8_path(it->path().lexically_relative(root)));
+            }
+            it.increment(walk_ec);
+            if (walk_ec) {
+                ++skipped_folders;
+                if (skipped_folder_details.size() < 50) {
+                    skipped_folder_details.push_back({{"path", ""}, {"error", walk_ec.message()}});
+                }
+                sakura::util::log_error("reconcile", std::string("directory walk error: ") + walk_ec.message());
+                break;
+            }
         }
     }
     json missing = json::array(), not_indexed = json::array(), duplicates = json::array(), unindexed = json::array();
@@ -1374,7 +1505,8 @@ bool reconcile(Store& store, Response& resp) {
         {"missingOnDiskCount", missing_count}, {"notIndexedCount", extra_count}, {"duplicateCount", duplicate_count},
         {"unindexedCount", new_count}, {"missingOnDisk", missing}, {"notIndexed", not_indexed}, {"duplicates", duplicates},
         {"brokenImagesCount", broken_count}, {"brokenImages", broken},
-        {"unindexed", unindexed}, {"skippedFolders", skipped_folders}, {"healthy", healthy}, {"hint", hint}});
+        {"unindexed", unindexed}, {"skippedFolders", skipped_folders},
+        {"skippedFolderDetails", skipped_folder_details}, {"healthy", healthy}, {"hint", hint}});
 }
 
 bool delete_disk_duplicates(Store& store, Response& resp, const json& body) {
@@ -1466,33 +1598,47 @@ bool merge_similar_images(Store& store, Response& resp, const json& body) {
         if (update.changed()) write.images.push_back(std::move(update));
         if (!source.source_url.empty() || !source.pixiv_id.empty() || !source.danbooru_id.empty() || !source.artist.empty())
             write.sources.push_back(std::move(source));
+        const auto prev_extra_folders = keep->extra_folders;
         keep->extra_folders = std::move(extra_folders);
-        store.commit_tag_write_locked(std::move(write));
-    }
-
-    bool users_changed = false;
-    for (auto& user : store.users_) {
-        bool likes_changed = false;
-        for (auto& id : user.liked_ids) {
-            if (!drop_set.contains(id)) continue;
-            id = keep_id;
-            likes_changed = true;
+        try {
+            store.commit_tag_write_locked(std::move(write));
+        } catch (...) {
+            keep->extra_folders = prev_extra_folders;
+            throw;
         }
-        if (!likes_changed) continue;
-        std::unordered_set<std::string> seen;
-        std::erase_if(user.liked_ids, [&](const auto& id) { return !seen.insert(id).second; });
-        users_changed = true;
     }
-    if (users_changed) store.save_users_locked(true);
 
     std::vector<std::string> drop_paths;
     drop_paths.reserve(drops.size());
     for (const auto& [_, path] : drops) drop_paths.push_back(path);
     json removed = json::array(), errors = json::array();
-    for (const auto& outcome : trash_images_batch_locked(store, drop_paths, true)) {
-        if (outcome.ok) removed.push_back(outcome.id);
-        else errors.push_back({{"id", outcome.id}, {"path", outcome.path}, {"error", outcome.error}});
+    std::unordered_set<std::string> actually_removed_ids;
+    // 禁用 trash_images_batch_locked 内即时清孤儿赞，先迁移合并项的点赞再统一清理。
+    for (const auto& outcome : trash_images_batch_locked(store, drop_paths, true, false)) {
+        if (outcome.ok) {
+            actually_removed_ids.insert(outcome.id);
+            removed.push_back(outcome.id);
+        } else {
+            errors.push_back({{"id", outcome.id}, {"path", outcome.path}, {"error", outcome.error}});
+        }
     }
+    if (!actually_removed_ids.empty()) {
+        bool users_changed = false;
+        for (auto& user : store.users_) {
+            bool likes_changed = false;
+            for (auto& id : user.liked_ids) {
+                if (!actually_removed_ids.contains(id)) continue;
+                id = keep_id;
+                likes_changed = true;
+            }
+            if (!likes_changed) continue;
+            std::unordered_set<std::string> seen;
+            std::erase_if(user.liked_ids, [&](const auto& id) { return !seen.insert(id).second; });
+            users_changed = true;
+        }
+        if (users_changed) store.save_users_locked(true);
+    }
+    store.prune_orphan_likes_locked();
     return reply_json(resp, {{"ok", errors.empty()}, {"keepId", keep_id}, {"mergedCount", drops.size()},
                         {"deleted", removed.size()}, {"failed", errors.size()}, {"batchId", batch_id},
                         {"removedIds", removed}, {"errors", errors}});

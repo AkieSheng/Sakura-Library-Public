@@ -8,6 +8,10 @@ endif
 ifneq (,$(filter Windows_NT,$(OS))$(findstring mingw,$(MAKE_HOST)))
 LDLIBS += -lws2_32
 EXE := .exe
+else
+CPPFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+CXXFLAGS += -fstack-protector-strong
+LDFLAGS += -Wl,-z,relro,-z,now
 endif
 
 TARGET := sakura-server$(EXE)

@@ -32,6 +32,12 @@ private:
     };
 
     Identity resolve_identity(const http::Request& req);
+    static bool is_native_client_request(const http::Request& req);
+    static bool should_echo_native_token(const http::Request& req, std::string_view cookie_name);
+    static std::string extract_bearer_token(const http::Request& req);
+    static std::string extract_user_token(const http::Request& req);
+    static std::string extract_site_unlock_token(const http::Request& req);
+    static std::string extract_vault_token(const http::Request& req);
     void resolve_rating(const Identity& id, bool& unrestricted, std::unordered_set<std::string>& allowed);
     bool require_admin(const http::Request& req, http::Response& resp, Identity& id, bool check_csrf);
     bool require_user(http::Response& resp, const Identity& id, bool allow_unverified = false);
@@ -68,7 +74,8 @@ private:
     };
     std::mutex auth_mutex_;
     std::unordered_map<std::string, LoginAttempts> attempts_;
-    std::unordered_map<std::string, int64_t> revoked_;
+    std::unordered_map<std::string, int64_t> admin_revoked_;
+    std::unordered_map<std::string, int64_t> user_revoked_;
     sec::IpClassifier ip_classifier_;
     sec::HumanCaptchaManager captcha_mgr_;
     sec::SlidingRateLimiter rate_limiter_;

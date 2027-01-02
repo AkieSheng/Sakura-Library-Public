@@ -205,7 +205,7 @@ bool Router::handle_media(const http::Request& req, http::Response& resp, const 
         }
         const std::string orig_mime = img::mime_for_ext(resp.file_path);
         const bool should_strip = is_restricted && !serving_thumb && strip_metadata && !identity.is_admin && !worker_ok &&
-                                  (orig_mime == "image/jpeg" || orig_mime == "image/png");
+                                  (orig_mime == "image/jpeg" || orig_mime == "image/png" || orig_mime == "image/webp");
         const bool want_enc = is_restricted && encrypt_restricted && !identity.is_admin && !worker_ok &&
             (is_https_request(req) || req.query_param("enc") == "1" || req.header("x-sakura-accept-enc") == "1");
         if (should_strip) {
@@ -521,6 +521,11 @@ void Router::handle_static(const http::Request& req, http::Response& resp, const
         resp.text(200, html, "text/html; charset=utf-8");
         resp.set_header("Cache-Control", "private, no-store");
     } else if (is_admin_asset) {
+        resp.set_header("Cache-Control", "private, no-store");
+    } else if (store_.is_site_locked() &&
+               !(rel_norm == "favicon.ico" || rel_norm == "img/favicon.svg" ||
+                 rel_norm.starts_with("css/") || rel_norm.starts_with("i18n/") || rel_norm.starts_with("js/"))) {
+        // 整站上锁时禁止 CDN 公共缓存非门禁壳资源（如 /img/contact-qr.png），防止已解锁访问后向访客泄露。
         resp.set_header("Cache-Control", "private, no-store");
     } else {
         resp.set_header("Cache-Control", "no-cache, must-revalidate");

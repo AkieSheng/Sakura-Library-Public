@@ -27,8 +27,6 @@
 
 #include "util.hpp"
 
-#include <openssl/rand.h>
-
 namespace sakura::sec {
 
 namespace {
@@ -46,12 +44,13 @@ int64_t now_ms() {
 }
 
 unsigned random_below(unsigned bound) {
-    const unsigned limit = 256 - 256 % bound;
-    unsigned char byte;
+    if (bound <= 1) return 0;
+    const uint64_t limit = (uint64_t{1} << 32) - ((uint64_t{1} << 32) % bound);
+    uint32_t value = 0;
     do {
-        if (RAND_bytes(&byte, 1) != 1) throw std::runtime_error("RAND_bytes failed");
-    } while (byte >= limit);
-    return byte % bound;
+        value = crypto::random_u32();
+    } while (value >= limit);
+    return value % bound;
 }
 
 template <typename Map, typename Timestamp>
@@ -132,8 +131,7 @@ std::string query_dns_txt(const std::string& domain) {
     std::vector<uint8_t> pkt;
     pkt.reserve(64 + domain.size());
 
-    static std::atomic<uint16_t> tx_seq{0x3100};
-    uint16_t txid = ++tx_seq;
+    const uint16_t txid = static_cast<uint16_t>(crypto::random_u32() & 0xFFFFu);
     pkt.push_back(static_cast<uint8_t>(txid >> 8));
     pkt.push_back(static_cast<uint8_t>(txid & 0xFF));
     // 标准 DNS 查询，RD=1
@@ -160,7 +158,11 @@ std::string query_dns_txt(const std::string& domain) {
     auto servers = system_dns_servers();
     size_t max_try = std::min<size_t>(servers.size(), 2);
     for (size_t si = 0; si < max_try; ++si) {
+#ifdef SOCK_CLOEXEC
+        int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+#else
         int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+#endif
         if (fd < 0) continue;
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
@@ -169,8 +171,9 @@ std::string query_dns_txt(const std::string& domain) {
             ::close(fd);
             continue;
         }
-        if (::sendto(fd, pkt.data(), pkt.size(), 0,
-                     reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) < 0) {
+        // 连接 UDP 套接字以限定内核只接收来自目标 DNS 服务器端口 53 的响应，并校验 QR 响应位。
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) != 0 ||
+            ::send(fd, pkt.data(), pkt.size(), 0) < 0) {
             ::close(fd);
             continue;
         }
@@ -185,7 +188,7 @@ std::string query_dns_txt(const std::string& domain) {
         ::close(fd);
         if (rlen < 12) continue;
         uint16_t rtx = static_cast<uint16_t>((resp[0] << 8) | resp[1]);
-        if (rtx != txid) continue;
+        if (rtx != txid || (resp[2] & 0x80) == 0) continue;
         uint16_t qd = static_cast<uint16_t>((resp[4] << 8) | resp[5]);
         uint16_t an = static_cast<uint16_t>((resp[6] << 8) | resp[7]);
         size_t pos = 12;

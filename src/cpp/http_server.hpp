@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +23,7 @@ struct Request {
     std::string path;
     std::string query_string;
     std::string remote_ip;
+    bool proxy_trusted = false;
     std::unordered_map<std::string, std::string> headers; // lowercase keys
     std::unordered_map<std::string, std::string> query;
     std::unordered_map<std::string, std::string> cookies;
@@ -58,6 +60,7 @@ public:
     void set_handler(Handler h) { handler_ = std::move(h); }
     void set_geo_block_cn_hk_mo_tw(bool enabled) { geo_block_ = enabled; }
     void set_require_cloudflare(bool enabled) { require_cf_ = enabled; }
+    void set_origin_secret(std::string secret) { origin_secret_ = std::move(secret); }
 
     bool start();
     void stop();
@@ -75,8 +78,13 @@ private:
     std::atomic<bool> running_{false};
     bool geo_block_ = true;
     bool require_cf_ = false;
+    std::string origin_secret_;
     Handler handler_;
 };
+
+bool is_valid_ip_literal(std::string_view ip);
+bool is_loopback_ip_strict(std::string_view ip);
+std::string normalize_ip_bucket(std::string_view ip);
 
 std::string url_decode(const std::string& s, bool plus_as_space = true);
 std::string status_reason(int code);

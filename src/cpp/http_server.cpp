@@ -1,6 +1,8 @@
+#include "crypto.hpp"
 #include "paths.hpp"
 #include "http_server.hpp"
 
+#include <cstdio>
 #include <fstream>
 #include <charconv>
 #include <chrono>
@@ -34,6 +36,70 @@
 namespace sakura::http {
 
 static constexpr size_t kMaxBodyBytes = 64ULL * 1024 * 1024;
+static constexpr size_t kMaxDefaultBodyBytes = 1024ULL * 1024;
+
+static bool is_large_upload_route(std::string_view method, std::string_view path) {
+    if (method != "POST") return false;
+    return path == "/api/user/upload" ||
+           path == "/api/user/direct-upload" ||
+           path == "/api/admin/images/upload" ||
+           path == "/api/admin/backgrounds";
+}
+
+bool is_valid_ip_literal(std::string_view ip) {
+    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN || ip.find('\0') != std::string_view::npos) return false;
+    const std::string s(ip);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, s.c_str(), &v4) == 1) return true;
+    in6_addr v6{};
+    return ::inet_pton(AF_INET6, s.c_str(), &v6) == 1;
+}
+
+bool is_loopback_ip_strict(std::string_view ip) {
+    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN || ip.find('\0') != std::string_view::npos) return false;
+    const std::string s(ip);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, s.c_str(), &v4) == 1) {
+        return (ntohl(v4.s_addr) >> 24) == 127;
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, s.c_str(), &v6) != 1) return false;
+    bool is_v6_loop = true;
+    for (int i = 0; i < 15; ++i) {
+        if (v6.s6_addr[i] != 0) { is_v6_loop = false; break; }
+    }
+    if (is_v6_loop && v6.s6_addr[15] == 1) return true;
+    bool is_v4_mapped = (v6.s6_addr[10] == 0xff && v6.s6_addr[11] == 0xff);
+    for (int i = 0; i < 10 && is_v4_mapped; ++i) {
+        if (v6.s6_addr[i] != 0) is_v4_mapped = false;
+    }
+    return is_v4_mapped && v6.s6_addr[12] == 127;
+}
+
+std::string normalize_ip_bucket(std::string_view ip) {
+    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN || ip.find('\0') != std::string_view::npos) return std::string(ip);
+    const std::string s(ip);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, s.c_str(), &v4) == 1) return s;
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, s.c_str(), &v6) != 1) return s;
+    bool is_v4_mapped = (v6.s6_addr[10] == 0xff && v6.s6_addr[11] == 0xff);
+    for (int i = 0; i < 10 && is_v4_mapped; ++i) {
+        if (v6.s6_addr[i] != 0) is_v4_mapped = false;
+    }
+    if (is_v4_mapped) {
+        char buf[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, v6.s6_addr + 12, buf, sizeof(buf))) return buf;
+    }
+    // 使用二进制解析提取高 64 位输出规范 /64 桶，防止 :: 压缩写法拆散同一网段。
+    char buf[48]{};
+    const unsigned g0 = (static_cast<unsigned>(v6.s6_addr[0]) << 8) | v6.s6_addr[1];
+    const unsigned g1 = (static_cast<unsigned>(v6.s6_addr[2]) << 8) | v6.s6_addr[3];
+    const unsigned g2 = (static_cast<unsigned>(v6.s6_addr[4]) << 8) | v6.s6_addr[5];
+    const unsigned g3 = (static_cast<unsigned>(v6.s6_addr[6]) << 8) | v6.s6_addr[7];
+    std::snprintf(buf, sizeof(buf), "%x:%x:%x:%x::/64", g0, g1, g2, g3);
+    return buf;
+}
 
 static bool is_valid_header_name(std::string_view name) {
     if (name.empty()) return false;
@@ -535,12 +601,29 @@ bool Server::start() {
         });
     }
 
+    std::int64_t last_accept_err_log_ms = 0;
     while (running_.load()) {
         sockaddr_in cli{};
         socklen_t clilen = sizeof(cli);
         std::intptr_t cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &clilen);
         if (cfd < 0) {
             if (!running_.load()) break;
+#ifdef _WIN32
+            const int err = WSAGetLastError();
+            const bool fd_exhausted = (err == WSAEMFILE || err == WSAENOBUFS);
+#else
+            const int err = errno;
+            const bool fd_exhausted = (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM);
+#endif
+            if (fd_exhausted) {
+                const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (now_ms - last_accept_err_log_ms >= 5000) {
+                    last_accept_err_log_ms = now_ms;
+                    sakura::util::log_error("accept", "socket descriptor exhausted, backing off 50ms");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
             continue;
         }
         int one = 1;
@@ -674,6 +757,10 @@ bool Server::handle_one_request(ConnState& conn) {
     bool seen_content_length = false;
     bool seen_host = false;
     bool seen_origin = false;
+    bool seen_auth = false;
+    bool seen_site_unlock = false;
+    bool seen_vault = false;
+    bool seen_client = false;
     for (size_t i = 1; i < head_lines.size(); ++i) {
         const std::string_view header = head_lines[i];
         if (header.size() > 8192 || ++header_count > 100) {
@@ -692,6 +779,10 @@ bool Server::handle_one_request(ConnState& conn) {
         }
         std::string hkey = sakura::util::to_lower_ascii(std::string(raw_key));
         std::string hval = sakura::util::trim(header.substr(col + 1));
+        if (hval.find('\0') != std::string::npos) {
+            send_bad_request();
+            return false;
+        }
         if (hkey == "transfer-encoding") {
             send_bad_request();
             return false;
@@ -708,6 +799,30 @@ bool Server::handle_one_request(ConnState& conn) {
                 return false;
             }
             seen_host = true;
+        } else if (hkey == "authorization") {
+            if (seen_auth) {
+                send_bad_request();
+                return false;
+            }
+            seen_auth = true;
+        } else if (hkey == "x-sakura-site-unlock") {
+            if (seen_site_unlock) {
+                send_bad_request();
+                return false;
+            }
+            seen_site_unlock = true;
+        } else if (hkey == "x-sakura-vault") {
+            if (seen_vault) {
+                send_bad_request();
+                return false;
+            }
+            seen_vault = true;
+        } else if (hkey == "x-sakura-client") {
+            if (seen_client) {
+                send_bad_request();
+                return false;
+            }
+            seen_client = true;
         } else if (hkey == "origin") {
             if (seen_origin) {
                 send_bad_request();
@@ -750,12 +865,66 @@ bool Server::handle_one_request(ConnState& conn) {
             return false;
         }
     }
-    if (content_len > kMaxBodyBytes) {
-        Response r;
-        r.json(413, "{\"error\":\"请求体过大\"}");
-        std::string hdr = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: "
-                        + std::to_string(r.body.size()) + "\r\nConnection: close\r\n\r\n" + r.body;
+    const bool peer_is_loopback = is_loopback_ip_strict(conn.remote_ip);
+    const bool origin_secret_ok = origin_secret_.empty() ||
+        crypto::constant_time_eq(req.header("x-sakura-origin-secret"), origin_secret_);
+    const bool proxy_trusted = peer_is_loopback || (!origin_secret_.empty() && origin_secret_ok);
+    req.proxy_trusted = proxy_trusted;
+    const bool is_mail_webhook = req.method == "POST" && req.path == "/api/internal/email-verify-webhook";
+    const char* blocked_region = (geo_block_ && proxy_trusted && !is_mail_webhook)
+        ? blocked_country_label(req.header("cf-ipcountry"))
+        : nullptr;
+    const bool cf_gate_blocked = require_cf_ && !peer_is_loopback &&
+        (!origin_secret_.empty() ? !origin_secret_ok : req.header("cf-ray").empty());
+    const bool is_head = req.method == "HEAD";
+    auto send_early = [&](int code, const std::string& content_type, const std::string& body,
+                          const std::string& extra_headers = "") {
+        std::string hdr = "HTTP/1.1 " + std::to_string(code) + " " + status_reason(code)
+                        + "\r\nContent-Type: " + content_type
+                        + "\r\nContent-Length: " + std::to_string(body.size())
+                        + "\r\nCache-Control: no-store, no-cache, must-revalidate"
+                        + "\r\nCDN-Cache-Control: no-store\r\nCloudflare-CDN-Cache-Control: no-store"
+                        + "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY"
+                        + "\r\nReferrer-Policy: strict-origin-when-cross-origin"
+                        + "\r\nPermissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+                        + "\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin"
+                        + extra_headers
+                        + "\r\nConnection: close\r\n\r\n";
+        if (!is_head) hdr += body;
         send_all(fd, hdr.data(), hdr.size());
+    };
+    // 在读取大请求体之前前置执行地域/源站门禁与方法/路由体积校验，避免鉴权前 Slow-POST 占满线程池。
+    if (blocked_region) {
+        std::string body, ct, extra = "\r\nVary: CF-IPCountry\r\nX-Robots-Tag: noindex, nofollow";
+        if (req.path.rfind("/api/", 0) == 0) {
+            body = nlohmann::json{
+                {"error", std::string("当前所在地区（") + blocked_region + "）不受支持，无法访问本站点"},
+                {"geoBlocked", true},
+                {"region", blocked_region},
+            }.dump();
+            ct = "application/json; charset=utf-8";
+        } else {
+            body = build_geo_blocked_html(blocked_region);
+            ct = "text/html; charset=utf-8";
+            extra += "\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                     "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+                     "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'";
+        }
+        send_early(451, ct, body, extra);
+        return false;
+    }
+    if (cf_gate_blocked) {
+        send_early(403, "text/plain; charset=utf-8",
+                   "Direct origin access is forbidden. Please access via Cloudflare.");
+        return false;
+    }
+    if ((req.method == "GET" || req.method == "HEAD" || req.method == "DELETE") && content_len > 0) {
+        send_bad_request();
+        return false;
+    }
+    const size_t body_limit = is_large_upload_route(req.method, req.path) ? kMaxBodyBytes : kMaxDefaultBodyBytes;
+    if (content_len > body_limit) {
+        send_early(413, "application/json; charset=utf-8", "{\"error\":\"请求体过大\"}");
         return false;
     }
     const auto body_start = std::chrono::steady_clock::now();
@@ -765,9 +934,19 @@ bool Server::handle_one_request(ConnState& conn) {
         buf.append(chunk, static_cast<size_t>(n));
     }
     if (content_len > 0) {
-        req.body = buf.substr(0, content_len);
-        buf.erase(0, content_len);
-        if (buf.empty() && buf.capacity() > 65536) std::string().swap(buf);
+        // 无管线尾字节时直接 swap 避免 128 MiB 峰值拷贝；存在尾字节且原容量过大时拷尾字节释放大缓冲区。
+        if (buf.size() == content_len) {
+            req.body.swap(buf);
+            buf.clear();
+        } else {
+            req.body.assign(buf.data(), content_len);
+            if (buf.capacity() > 65536) {
+                std::string tail(buf.data() + content_len, buf.size() - content_len);
+                buf.swap(tail);
+            } else {
+                buf.erase(0, content_len);
+            }
+        }
     }
 
     const auto conn_hdr = sakura::util::to_lower_ascii(req.header("connection"));
@@ -776,33 +955,7 @@ bool Server::handle_one_request(ConnState& conn) {
                       (conn.req_count + 1 < kMaxRequestsPerConn);
     Response resp;
 
-    // 源站地域兜底：拦截来自中国大陆、中国香港、中国澳门、中国台湾、朝鲜和蒙古的请求。
-    // 例外：内部邮件验证 Webhook（受 256-bit HMAC-SHA256 + 300s 重放窗口 + 验签失败隐身 404 保护）
-    // 需放行任意 Cloudflare 边缘 PoP（QQ/网易等国内发信服务器就近接入 HK/TW 边缘时 Worker 会在该 PoP 发起回调）。
-    const bool is_mail_webhook = req.method == "POST" && req.path == "/api/internal/email-verify-webhook";
-    const char* blocked_region = (geo_block_ && !is_mail_webhook) ? blocked_country_label(req.header("cf-ipcountry")) : nullptr;
-    if (blocked_region) {
-        if (req.path.rfind("/api/", 0) == 0) {
-            const nlohmann::json body = {
-                {"error", std::string("当前所在地区（") + blocked_region + "）不受支持，无法访问本站点"},
-                {"geoBlocked", true},
-                {"region", blocked_region},
-            };
-            resp.json(451, body.dump());
-        } else {
-            resp.text(451, build_geo_blocked_html(blocked_region), "text/html; charset=utf-8");
-        }
-        resp.set_header("Cache-Control", "no-store, no-cache, must-revalidate");
-        resp.set_header("CDN-Cache-Control", "no-store");
-        resp.set_header("Cloudflare-CDN-Cache-Control", "no-store");
-        resp.set_header("Vary", "CF-IPCountry");
-        resp.set_header("X-Robots-Tag", "noindex, nofollow");
-        keep_alive = false;
-    } else if (require_cf_ && !sakura::util::is_loopback_ip(conn.remote_ip) && req.header("cf-ray").empty()) {
-        resp.text(403, "Direct origin access is forbidden. Please access via Cloudflare.", "text/plain; charset=utf-8");
-        resp.set_header("Cache-Control", "no-store");
-        keep_alive = false;
-    } else if (handler_) {
+    if (handler_) {
         try {
             handler_(req, resp);
         } catch (const nlohmann::json::exception&) {
@@ -810,7 +963,7 @@ bool Server::handle_one_request(ConnState& conn) {
             resp.json(400, R"({"error":"请求字段格式错误"})");
             resp.set_header("Cache-Control", "no-store");
         } catch (const std::exception& e) {
-            std::cerr << "Request failed: " << e.what() << '\n';
+            sakura::util::log_error("http", e.what());
             resp = {};
             resp.json(500, R"({"error":"服务端处理失败"})");
             resp.set_header("Cache-Control", "no-store");
@@ -819,7 +972,6 @@ bool Server::handle_one_request(ConnState& conn) {
         resp.text(404, "Not Found");
     }
 
-    const bool is_head = req.method == "HEAD";
     std::uintmax_t file_size = 0, offset = 0;
     if (!resp.file_path.empty()) {
         std::error_code error;
@@ -897,8 +1049,9 @@ bool Server::handle_one_request(ConnState& conn) {
     resp.set_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
     resp.set_header("Cross-Origin-Opener-Policy", "same-origin");
     resp.set_header("Cross-Origin-Resource-Policy", "same-origin");
-    if (sakura::util::to_lower_ascii(req.header("x-forwarded-proto")) == "https" ||
-        req.header("cf-visitor").find("https") != std::string::npos) {
+    if (proxy_trusted &&
+        (sakura::util::to_lower_ascii(req.header("x-forwarded-proto")) == "https" ||
+         req.header("cf-visitor").find("https") != std::string::npos)) {
         resp.set_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     }
     if (resp.content_type.find("text/html") != std::string::npos) {
@@ -936,7 +1089,7 @@ bool Server::handle_one_request(ConnState& conn) {
                 remaining -= count;
             }
 #else
-            int ffd = ::open(resp.file_path.c_str(), O_RDONLY);
+            int ffd = ::open(resp.file_path.c_str(), O_RDONLY | O_CLOEXEC);
             if (ffd < 0) return false;
             off_t off = static_cast<off_t>(offset);
             ssize_t rem = file_size;

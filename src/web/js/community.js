@@ -17,6 +17,8 @@
     dirty: true,
   };
   let textUpdates;
+  let loadPending = false;
+  let loadEpoch = 0;
 
   const isVisible = () => {
     const view = $('view-community');
@@ -209,7 +211,11 @@
   }
 
   async function load(page) {
-    if (state.loading) return;
+    if (Number.isFinite(page)) state.page = Math.max(1, page);
+    if (state.loading) {
+      loadPending = true;
+      return;
+    }
     if (!window.Auth || !Auth.canBrowse) {
       if (window.Auth) Auth.requireLogin(t('community.loginRequired'), () => {
         if (window.App) App.showView('community');
@@ -218,11 +224,12 @@
     }
 
     state.loading = true;
-    if (Number.isFinite(page)) state.page = Math.max(1, page);
+    const reqEpoch = ++loadEpoch;
     // 加载过程不再向已经删除的 communityStats 节点写“正在读取社区…”。
     // 这样 DOM 与脚本保持一一对应，避免维护者误以为统计字幕仍属于社区页面的固定结构。
     try {
       const data = await API.community(state.page, state.pageSize);
+      if (reqEpoch !== loadEpoch || loadPending) return;
       state.page = data.page || 1;
       state.pageCount = Math.max(1, data.pageCount || 1);
       state.total = data.total || 0;
@@ -231,6 +238,7 @@
       state.dirty = false;
       render();
     } catch (err) {
+      if (reqEpoch !== loadEpoch) return;
       if (err.status === 401 && window.Auth) {
         Auth.requireLogin(t('community.loginRequired'), () => App.showView('community'));
       } else {
@@ -238,6 +246,10 @@
       }
     } finally {
       state.loading = false;
+      if (loadPending) {
+        loadPending = false;
+        if (window.Auth && Auth.canBrowse) load(state.page);
+      }
     }
   }
 
@@ -266,8 +278,21 @@
     document.addEventListener('user:changed', () => {
       state.page = 1;
       state.items = [];
+      state.total = 0;
+      state.pageCount = 1;
       state.dirty = true;
-      if (isVisible() && Auth.canBrowse) load(1);
+      textUpdates = undefined;
+      loadEpoch += 1;
+      const feed = $('communityFeed');
+      if (feed) feed.textContent = '';
+      const pager = $('communityPager');
+      if (pager) pager.textContent = '';
+      if (!window.Auth || !Auth.canBrowse) {
+        $('communityEmpty')?.classList.add('is-hidden');
+        loadPending = false;
+        return;
+      }
+      if (isVisible()) load(1);
     });
   });
 

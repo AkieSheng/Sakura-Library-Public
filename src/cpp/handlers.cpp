@@ -24,6 +24,42 @@ namespace fs = std::filesystem;
 
 namespace sakura::api {
 
+static std::string normalize_email_domain(std::string domain) {
+    domain = core::to_lower_ascii(sakura::util::trim(std::move(domain)));
+    while (!domain.empty() && domain.back() == '.') domain.pop_back();
+    return domain;
+}
+
+static std::string email_provider_family(const std::string& domain) {
+    const std::string d = normalize_email_domain(domain);
+    if (d.empty()) return "";
+    if (d == "qq.com" || d == "foxmail.com") return "qq";
+    if (d == "163.com" || d == "126.com" || d == "yeah.net") return "netease";
+    if (d == "gmail.com" || d == "googlemail.com") return "google";
+    if (d == "outlook.com" || d == "hotmail.com" || d == "live.com" || d == "msn.com" ||
+        d.ends_with(".protection.outlook.com")) return "microsoft";
+    return d;
+}
+
+static bool webhook_dkim_aligned(const std::string& lower_header, const json& body, bool dkim_pass) {
+    if (!dkim_pass || lower_header.empty()) return false;
+    const auto at = lower_header.rfind('@');
+    if (at == std::string::npos || at + 1 >= lower_header.size()) return false;
+    const std::string hdr_dom = normalize_email_domain(lower_header.substr(at + 1));
+    const std::string hdr_family = email_provider_family(hdr_dom);
+    // 严格要求载荷附带 dkimDomains 数组并在服务端独立校验域对齐，不再信任无域名的布尔标志。
+    auto it = body.find("dkimDomains");
+    if (it == body.end() || !it->is_array()) return false;
+    for (const auto& item : *it) {
+        if (!item.is_string()) continue;
+        const std::string sign_dom = normalize_email_domain(item.get<std::string>());
+        if (!sign_dom.empty() && (sign_dom == hdr_dom || email_provider_family(sign_dom) == hdr_family)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_cross_site_origin(const http::Request& req) {
     const std::string fetch_site = core::to_lower_ascii(req.header("sec-fetch-site"));
     if (fetch_site == "cross-site") return true;
@@ -41,6 +77,42 @@ static bool is_cross_site_origin(const http::Request& req) {
 }
 
 Router::Router(core::Store& store) : store_(store) {}
+
+bool Router::is_native_client_request(const http::Request& req) {
+    const std::string tag = core::to_lower_ascii(sakura::util::trim(req.header("x-sakura-client")));
+    return tag.size() > 4 && tag.starts_with("kmp-");
+}
+
+// 防 HttpOnly Cookie 降级导出：仅在原生客户端且未附带浏览器禁止伪造的 Sec-Fetch-Site 与对应 Cookie 时回传明文令牌。
+// 约束：不拦截 Sec-Fetch-Mode，避免误伤非浏览器 HTTP 客户端（如 Node undici fetch 默认附带 sec-fetch-mode: cors）。
+bool Router::should_echo_native_token(const http::Request& req, std::string_view cookie_name) {
+    if (!is_native_client_request(req)) return false;
+    if (!req.header("sec-fetch-site").empty()) return false;
+    if (!cookie_name.empty() && !sakura::util::trim(req.cookie(std::string(cookie_name))).empty()) return false;
+    return true;
+}
+
+std::string Router::extract_bearer_token(const http::Request& req) {
+    const std::string auth = sakura::util::trim(req.header("authorization"));
+    if (auth.size() <= 7) return "";
+    if (core::to_lower_ascii(auth.substr(0, 7)) != "bearer ") return "";
+    return sakura::util::trim(auth.substr(7));
+}
+
+std::string Router::extract_user_token(const http::Request& req) {
+    if (auto tok = sakura::util::trim(req.cookie("sakura_user")); !tok.empty()) return tok;
+    return extract_bearer_token(req);
+}
+
+std::string Router::extract_site_unlock_token(const http::Request& req) {
+    if (auto tok = sakura::util::trim(req.cookie("sakura_site_unlock")); !tok.empty()) return tok;
+    return sakura::util::trim(req.header("x-sakura-site-unlock"));
+}
+
+std::string Router::extract_vault_token(const http::Request& req) {
+    if (auto tok = sakura::util::trim(req.cookie("sakura_vault")); !tok.empty()) return tok;
+    return sakura::util::trim(req.header("x-sakura-vault"));
+}
 
 Router::Identity Router::resolve_identity(const http::Request& req) {
     Identity id;
@@ -63,11 +135,11 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
     int64_t now = unix_now();
 
     auto atok = req.cookie("sakura_session");
-    auto utok = req.cookie("sakura_user");
+    auto utok = extract_user_token(req);
     if (!atok.empty() || !utok.empty()) {
         std::lock_guard guard(auth_mutex_);
-        if (revoked_.contains(atok)) atok.clear();
-        if (revoked_.contains(utok)) utok.clear();
+        if (!atok.empty() && admin_revoked_.contains(atok)) atok.clear();
+        if (!utok.empty() && user_revoked_.contains(utok)) utok.clear();
     }
     if (!atok.empty()) {
         std::string payload;
@@ -108,10 +180,12 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
             }
         }
     }
+    std::string verified_stok;
+    std::string verified_vtok;
     if (id.is_admin) {
         id.site_unlocked = true;
     } else if (!site_ver.empty()) {
-        const auto stok = req.cookie("sakura_site_unlock");
+        const auto stok = extract_site_unlock_token(req);
         if (!stok.empty()) {
             std::string payload;
             if (crypto::verify_token(user_key, stok, payload)) {
@@ -121,6 +195,7 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
                     const int64_t exp = (exp_it != j.end() && exp_it->is_number_integer()) ? exp_it->get<int64_t>() : 0;
                     if (string_field(j, "role") == "site_unlock" && exp > now && string_field(j, "ver") == site_ver) {
                         id.site_unlocked = true;
+                        verified_stok = stok;
                         const auto sid = string_field(j, "sid");
                         if (!sid.empty()) id.unlock_sid = sid;
                     }
@@ -130,7 +205,7 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
     }
 
     if (!lock_versions.empty()) {
-        const auto vtok = req.cookie("sakura_vault");
+        const auto vtok = extract_vault_token(req);
         if (!vtok.empty()) {
             std::string payload;
             if (crypto::verify_token(user_key, vtok, payload)) {
@@ -141,7 +216,7 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
                     const auto locks_it = j.find("locks");
                     if (string_field(j, "role") == "vault" && exp > now && locks_it != j.end()) {
                         const auto sid = string_field(j, "sid");
-                        if (id.unlock_sid.empty() && !sid.empty()) id.unlock_sid = sid;
+                        const size_t before_count = id.unlocked_folders.size();
                         const auto record_unlocked = [&](const std::string& lkey) {
                             if (id.unlocked_folders.insert(lkey).second) {
                                 id.unlocked_folder_order.push_back(lkey);
@@ -169,17 +244,19 @@ Router::Identity Router::resolve_identity(const http::Request& req) {
                                 }
                             }
                         }
+                        if (id.unlocked_folders.size() > before_count) {
+                            verified_vtok = vtok;
+                            if (id.unlock_sid.empty() && !sid.empty()) id.unlock_sid = sid;
+                        }
                     }
                 }
             }
         }
     }
-    // 兼容历史解锁 Cookie（无 sid 字段）：稳定派生不透明会话标识以支撑签名 URL 绑定。
+    // 兼容历史解锁 Cookie（无 sid 字段）：仅使用已验签通过的令牌稳定派生不透明会话标识。
     if (!id.is_admin && id.user_id.empty() && id.unlock_sid.empty() &&
         (id.site_unlocked || !id.unlocked_folders.empty())) {
-        const auto stok = req.cookie("sakura_site_unlock");
-        const auto vtok = req.cookie("sakura_vault");
-        id.unlock_sid = crypto::sha256_hex(stok + "|" + vtok).substr(0, 32);
+        id.unlock_sid = crypto::sha256_hex(verified_stok + "|" + verified_vtok).substr(0, 32);
     }
     return id;
 }
@@ -193,27 +270,6 @@ static std::string mask_ip_for_log(const std::string& ip) {
         return ip.substr(0, second == std::string::npos ? colon + 1 : second + 1) + "x";
     }
     return "masked";
-}
-
-// IPv6 归并至 /64 前缀桶，防止同一网段轮换地址绕过配额。
-static std::string normalize_ip_bucket(const std::string& ip) {
-    if (ip.find(':') == std::string::npos) return ip;
-    std::string prefix;
-    size_t start = 0;
-    int groups = 0;
-    while (groups < 4 && start < ip.size()) {
-        const auto colon = ip.find(':', start);
-        if (colon == std::string::npos) {
-            if (!prefix.empty()) prefix += ':';
-            prefix += ip.substr(start);
-            break;
-        }
-        if (!prefix.empty()) prefix += ':';
-        prefix += ip.substr(start, colon - start);
-        start = colon + 1;
-        ++groups;
-    }
-    return prefix + "::/64";
 }
 
 static std::string media_signing_subkey(const std::string& user_key) {
@@ -362,7 +418,7 @@ bool Router::enforce_restricted_media_quota(const http::Request& req, http::Resp
                                             const Identity& id, std::string_view kind) {
     if (id.is_admin) return true;
     const std::string ip = resolved_client_ip(req);
-    const std::string ip_bucket = normalize_ip_bucket(ip);
+    const std::string ip_bucket = http::normalize_ip_bucket(ip);
     const std::string subject = !id.user_id.empty()
         ? ("u:" + id.user_id)
         : (!id.unlock_sid.empty() ? ("v:" + id.unlock_sid) : "anon");
@@ -498,12 +554,13 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
         const bool dmarc_pass = body.value("dmarcPass", false);
         const std::string lower_header = core::to_lower_ascii(header_from);
         const std::string lower_envelope = core::to_lower_ascii(envelope_from);
+        const bool dkim_aligned = webhook_dkim_aligned(lower_header, body, dkim_pass);
         bool matched = false;
         std::string primary;
-        // 仅在 DMARC 通过（或 DKIM 通过且信封与头地址完全一致）时采信 headerFrom；
+        // 仅在 DMARC 通过（或 DKIM 签名域已与头地址对齐且信封与头地址完全一致）时采信 headerFrom；
         // SPF 通过只用于确认精确匹配的 envelopeFrom，禁止交叉套用到不同的 headerFrom。
         const bool header_trusted = !lower_header.empty() &&
-                                    (dmarc_pass || (dkim_pass && !lower_envelope.empty() && lower_envelope == lower_header));
+                                    (dmarc_pass || (dkim_aligned && !lower_envelope.empty() && lower_envelope == lower_header));
         if (header_trusted) {
             primary = header_from;
             matched = email_verify_mgr_.confirm_webhook(header_from, code, true);
@@ -522,7 +579,7 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
                   << " spf=" << (spf_pass ? 1 : 0)
                   << " dkim=" << (dkim_pass ? 1 : 0)
                   << " dmarc=" << (dmarc_pass ? 1 : 0)
-                  << " cc=" << (req.header("cf-ipcountry").empty() ? "-" : req.header("cf-ipcountry"))
+                  << " cc=" << (trusted_cf_country(req).empty() ? "-" : trusted_cf_country(req))
                   << '\n';
         ok_json(resp, {{"ok", true}, {"matched", matched}});
         return;
@@ -556,7 +613,7 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
                             (req.path == "/" || req.path == "/index.html" || req.path.find('.') == std::string::npos);
         if (is_api || is_doc) {
             const std::string cip = resolved_client_ip(req);
-            const std::string cf_cc = req.header("cf-ipcountry");
+            const std::string cf_cc = trusted_cf_country(req);
             const auto risk = ip_classifier_.classify(cip, cf_cc);
             const bool resolved_attr = (risk.asn != 0 || risk.category != "residential");
             std::string fp_key;
@@ -620,31 +677,36 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
                 }
                 // 文档请求仅在原本携带 cf_clearance 时 302 触发边缘复验；未携带时直接放行，避免 302 自重定向死循环
                 if (has_cf_clearance) {
+                    const std::string safe_loc =
+                        (!req.path.empty() && req.path.front() == '/' &&
+                         !req.path.starts_with("//") && req.path.find('\\') == std::string::npos)
+                        ? req.path : "/";
                     resp.status = 302;
                     resp.body.clear();
-                    resp.set_header("Location", req.path.empty() ? "/" : req.path);
+                    resp.set_header("Location", safe_loc);
                     return;
                 }
             }
         }
     }
 
-    // 按真实客户端 IP 进行分层滑动窗口限流（防批量注册、爆破与自动化刷接口）
+    // 按真实客户端 IP 桶（IPv6 归并 /64）进行分层滑动窗口限流（防批量注册、爆破与自动化刷接口）
     if (req.path.rfind("/api/", 0) == 0 && req.path != "/api/health") {
         const std::string cip = resolved_client_ip(req);
-        const bool external_ip = !sakura::util::is_loopback_ip(cip);
+        const std::string cip_bucket = http::normalize_ip_bucket(cip);
+        const bool external_ip = !http::is_loopback_ip_strict(cip);
         int retry_after = 0;
         bool allowed_rate = true;
         if (req.method == "POST" && req.path == "/api/user/register") {
-            allowed_rate = rate_limiter_.allow("reg:" + cip, external_ip ? 8 : 120, 3600, retry_after);
+            allowed_rate = rate_limiter_.allow("reg:" + cip_bucket, external_ip ? 8 : 120, 3600, retry_after);
         } else if (req.method == "POST" && req.path == "/api/user/email/start") {
-            allowed_rate = rate_limiter_.allow("em:" + cip, external_ip ? 20 : 200, 600, retry_after);
+            allowed_rate = rate_limiter_.allow("em:" + cip_bucket, external_ip ? 20 : 200, 600, retry_after);
         } else if (req.method == "POST" && req.path.rfind("/api/user/captcha/", 0) == 0) {
-            allowed_rate = rate_limiter_.allow("cap:" + cip, 40, 60, retry_after);
+            allowed_rate = rate_limiter_.allow("cap:" + cip_bucket, 40, 60, retry_after);
         } else if (is_write) {
-            allowed_rate = rate_limiter_.allow("wr:" + cip, external_ip ? 120 : 600, 60, retry_after);
+            allowed_rate = rate_limiter_.allow("wr:" + cip_bucket, external_ip ? 120 : 600, 60, retry_after);
         } else {
-            allowed_rate = rate_limiter_.allow("rd:" + cip, external_ip ? 300 : 1200, 60, retry_after);
+            allowed_rate = rate_limiter_.allow("rd:" + cip_bucket, external_ip ? 300 : 1200, 60, retry_after);
         }
         if (!allowed_rate) {
             resp.set_header("Retry-After", std::to_string(retry_after));
@@ -709,10 +771,18 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
     }
     if (handle_media(req, resp, id)) return;
 
-    if (req.method == "POST" && (req.path == "/api/admin/login" || req.path == "/api/user/login" ||
-                                 req.path == "/api/visitor/site-unlock" || req.path == "/api/visitor/folder-unlock")) {
+    const bool is_user_unlock_throttle = req.method == "POST" && req.path == "/api/user/unlock" && !id.user_id.empty();
+    const bool is_user_pw_throttle = req.method == "POST" && req.path == "/api/user/password" && !id.user_id.empty();
+    if (is_user_unlock_throttle || is_user_pw_throttle ||
+        (req.method == "POST" && (req.path == "/api/admin/login" || req.path == "/api/user/login" ||
+                                  req.path == "/api/visitor/site-unlock" || req.path == "/api/visitor/folder-unlock"))) {
         auto now = unix_now();
-        auto key = req.path + ":" + resolved_client_ip(req);
+        const std::string cip_bucket = http::normalize_ip_bucket(resolved_client_ip(req));
+        std::vector<std::string> keys;
+        keys.push_back(req.path + ":" + cip_bucket);
+        if (is_user_unlock_throttle || is_user_pw_throttle) {
+            keys.push_back(req.path + ":u:" + id.user_id);
+        }
         const bool is_folder_unlock = req.path == "/api/visitor/folder-unlock";
         if (is_folder_unlock) {
             const auto preview_body = json::parse(req.body, nullptr, false);
@@ -721,78 +791,130 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
                 std::replace(f.begin(), f.end(), '\\', '/');
                 while (!f.empty() && f.front() == '/') f.erase(f.begin());
                 while (!f.empty() && f.back() == '/') f.pop_back();
-                if (!f.empty()) key += ":" + core::to_lower_ascii(f);
+                if (!f.empty()) keys[0] += ":" + core::to_lower_ascii(f);
             }
         }
         {
             std::lock_guard guard(auth_mutex_);
-            auto it = attempts_.find(key);
-            if (it != attempts_.end() && it->second.locked_until > now) {
-                resp.set_header("Retry-After", std::to_string(it->second.locked_until - now));
+            int64_t retry_after = 0;
+            for (const auto& k : keys) {
+                auto it = attempts_.find(k);
+                if (it != attempts_.end() && it->second.locked_until > now) {
+                    retry_after = std::max(retry_after, it->second.locked_until - now);
+                }
+            }
+            if (retry_after > 0) {
+                resp.set_header("Retry-After", std::to_string(retry_after));
                 err_json(resp, 429, "尝试次数过多，请稍后再试");
                 return;
             }
         }
         if (req.path == "/api/admin/login") handle_admin(req, resp, id);
-        else if (req.path == "/api/user/login") handle_user(req, resp, id);
+        else if (req.path == "/api/user/login" || is_user_unlock_throttle || is_user_pw_throttle) handle_user(req, resp, id);
         else handle_visitor(req, resp, id);
         const bool is_unlock_route = is_folder_unlock || req.path == "/api/visitor/site-unlock";
-        const bool count_failure = is_unlock_route ? (resp.status == 401 || resp.status == 404) : (resp.status != 200);
+        const bool count_failure = is_user_unlock_throttle ? (resp.status == 400)
+                                 : is_user_pw_throttle     ? (resp.status == 401)
+                                 : is_unlock_route         ? (resp.status == 401 || resp.status == 404)
+                                                           : (resp.status != 200);
+        const size_t max_failures = is_user_unlock_throttle ? 12 : 8;
+        const int64_t lock_secs = is_user_unlock_throttle ? 300 : 180;
         std::lock_guard guard(auth_mutex_);
         if (resp.status == 200) {
-            attempts_.erase(key);
+            for (const auto& k : keys) attempts_.erase(k);
         } else if (count_failure) {
-            if (attempts_.size() >= 16384) {
-                std::erase_if(attempts_, [&](const auto& kv) {
-                    return kv.second.locked_until <= now &&
-                           (kv.second.failures.empty() || kv.second.failures.back() <= now - 600);
-                });
+            for (const auto& k : keys) {
                 if (attempts_.size() >= 16384) {
-                    std::vector<std::pair<int64_t, decltype(attempts_)::iterator>> activity;
-                    activity.reserve(attempts_.size());
-                    for (auto it = attempts_.begin(); it != attempts_.end(); ++it) {
-                        const auto& [failures, locked_until] = it->second;
-                        activity.emplace_back(std::max(locked_until, failures.empty() ? int64_t(0) : failures.back()), it);
-                    }
-                    const auto oldest_end = activity.begin() + activity.size() / 4;
-                    std::nth_element(activity.begin(), oldest_end, activity.end(), [](const auto& a, const auto& b) {
-                        return a.first < b.first;
+                    std::erase_if(attempts_, [&](const auto& kv) {
+                        return kv.second.locked_until <= now &&
+                               (kv.second.failures.empty() || kv.second.failures.back() <= now - 600);
                     });
-                    for (auto it = activity.begin(); it != oldest_end; ++it) attempts_.erase(it->second);
+                    if (attempts_.size() >= 16384) {
+                        std::vector<std::pair<int64_t, decltype(attempts_)::iterator>> activity;
+                        activity.reserve(attempts_.size());
+                        for (auto it = attempts_.begin(); it != attempts_.end(); ++it) {
+                            const auto& [failures, locked_until] = it->second;
+                            activity.emplace_back(std::max(locked_until, failures.empty() ? int64_t(0) : failures.back()), it);
+                        }
+                        const auto oldest_end = activity.begin() + activity.size() / 4;
+                        std::nth_element(activity.begin(), oldest_end, activity.end(), [](const auto& a, const auto& b) {
+                            return a.first < b.first;
+                        });
+                        for (auto it = activity.begin(); it != oldest_end; ++it) attempts_.erase(it->second);
+                    }
                 }
-            }
-            auto& entry = attempts_[key];
-            auto& failures = entry.failures;
-            while (!failures.empty() && failures.front() <= now - 600) failures.pop_front();
-            failures.push_back(now);
-            if (failures.size() >= 8) {
-                entry.locked_until = now + 180;
-                failures.clear();
+                auto& entry = attempts_[k];
+                auto& failures = entry.failures;
+                while (!failures.empty() && failures.front() <= now - 600) failures.pop_front();
+                failures.push_back(now);
+                if (failures.size() >= max_failures) {
+                    entry.locked_until = now + lock_secs;
+                    failures.clear();
+                }
             }
         }
         return;
     }
     if (req.method == "POST" && (req.path == "/api/user/logout" || req.path == "/api/admin/logout")) {
-        bool admin = req.path == "/api/admin/logout";
-        // 与主分支一致：登出豁免 CSRF，避免 CSRF 过期时无法退出，但仍撤销会话令牌。
-        if (admin ? id.is_admin : !id.user_id.empty()) {
+        const bool admin = req.path == "/api/admin/logout";
+        // 与主分支一致：登出豁免 CSRF，避免 CSRF 过期时无法退出，但仍撤销已验证有效的会话令牌。
+        std::vector<std::pair<std::string, int64_t>> to_revoke;
+        const int64_t check_now = unix_now();
+        if (admin) {
+            if (id.is_admin) {
+                if (auto tok = req.cookie("sakura_session"); !tok.empty()) {
+                    const int64_t exp = id.admin_exp > check_now ? std::min<int64_t>(id.admin_exp, check_now + 7 * 86400)
+                                                                 : check_now + 7 * 86400;
+                    to_revoke.emplace_back(std::move(tok), exp);
+                }
+            }
+        } else {
+            const std::string cookie_tok = sakura::util::trim(req.cookie("sakura_user"));
+            const std::string bearer_tok = extract_bearer_token(req);
+            if (!cookie_tok.empty() || !bearer_tok.empty()) {
+                std::string user_key;
+                {
+                    std::shared_lock lk(store_.mutex());
+                    user_key = effective_user_signing_key(store_.admin_);
+                }
+                const auto accept_valid_user_tok = [&](const std::string& cand) {
+                    if (cand.empty()) return;
+                    std::string payload;
+                    if (!crypto::verify_token(user_key, cand, payload)) return;
+                    const auto j = json::parse(payload, nullptr, false);
+                    if (!j.is_object()) return;
+                    const auto exp_it = j.find("exp");
+                    const int64_t exp = (exp_it != j.end() && exp_it->is_number_integer()) ? exp_it->get<int64_t>() : 0;
+                    if (string_field(j, "role") == "user" && exp > check_now) {
+                        to_revoke.emplace_back(cand, std::min<int64_t>(exp, check_now + 30 * 86400));
+                    }
+                };
+                accept_valid_user_tok(cookie_tok);
+                if (bearer_tok != cookie_tok) accept_valid_user_tok(bearer_tok);
+            }
+        }
+        if (!to_revoke.empty()) {
             std::lock_guard guard(auth_mutex_);
+            auto& bucket = admin ? admin_revoked_ : user_revoked_;
             auto now = unix_now();
-            std::erase_if(revoked_, [&](const auto& item) { return item.second <= now; });
+            std::erase_if(bucket, [&](const auto& item) { return item.second <= now; });
             static constexpr size_t kMaxRevokedEntries = 16384;
-            if (revoked_.size() >= kMaxRevokedEntries) {
+            if (bucket.size() >= kMaxRevokedEntries) {
                 std::vector<std::pair<int64_t, std::string>> order;
-                order.reserve(revoked_.size());
-                for (const auto& [tok, exp] : revoked_) order.emplace_back(exp, tok);
+                order.reserve(bucket.size());
+                for (const auto& [tok, exp] : bucket) order.emplace_back(exp, tok);
                 const size_t evict = order.size() / 4;
                 std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(evict), order.end());
-                for (size_t i = 0; i < evict; ++i) revoked_.erase(order[i].second);
+                for (size_t i = 0; i < evict; ++i) bucket.erase(order[i].second);
             }
-            revoked_[req.cookie(admin ? "sakura_session" : "sakura_user")] = now + (admin ? 7 : 30) * 86400;
+            for (const auto& [tok, exp] : to_revoke) bucket[tok] = exp;
         }
     }
 
     if (req.path == "/api/health" && req.method == "GET") {
+        bool unrestricted = false;
+        std::unordered_set<std::string> allowed;
+        resolve_rating(id, unrestricted, allowed);
         std::shared_lock lk(store_.mutex());
         const bool bypass = id.is_admin;
         size_t image_count = 0;
@@ -800,10 +922,14 @@ void Router::dispatch(const http::Request& req, http::Response& resp) {
             image_count = store_.images_.size();
         } else {
             for (const auto& im : store_.images_) {
-                if (im.visible && !store_.is_folder_locked_locked(im.folder)) ++image_count;
+                if (!im.visible) continue;
+                if (!store_.image_allowed_by_folder_locks_locked(im, false, id.unlocked_folders)) continue;
+                if (!core::image_allowed_by_rating(im, unrestricted, allowed)) continue;
+                ++image_count;
             }
         }
-        int tag_count = static_cast<int>(store_.list_tags_locked(bypass, true, {}, "", false, 0, bypass).size());
+        int tag_count = static_cast<int>(store_.list_tags_locked(
+            bypass, unrestricted, allowed, "", false, 0, bypass, id.unlocked_folders).size());
         ok_json(resp, {
             {"ok", true},
             {"images", image_count},
@@ -980,6 +1106,7 @@ bool Router::handle_admin_library_meta(const http::Request& req, http::Response&
             {"folders", build_admin_folders_locked(store_)},
             {"totalBytes", total_bytes},
             {"revision", store_.revision_},
+            {"logWriteFailures", sakura::util::log_write_failures()},
             {"pendingUploads", p_up},
             {"pendingSuggestions", p_sg},
             {"pendingDeletions", p_dl},
@@ -1008,16 +1135,57 @@ bool Router::handle_admin_library_meta(const http::Request& req, http::Response&
         }
         if (req.method == "POST") {
             auto body = parse_json_body(req);
-            auto [created, name] = store_.add_extra_tag(body.value("name", ""));
+            const auto name = core::normalize_tag(body.value("name", ""));
             if (name.empty()) { err_json(resp, 400, "标签名不能为空"); return true; }
+            const auto low = core::to_lower_ascii(name);
+            bool created = false;
+            {
+                std::unique_lock lk(store_.mutex());
+                if (store_.scan_running_) { err_json(resp, 409, "图库正在重新索引，请稍后重试"); return true; }
+                bool exists = false;
+                for (const auto& im : store_.images_) {
+                    for (const auto& t : im.tags) {
+                        if (core::to_lower_ascii(t) == low) { exists = true; break; }
+                    }
+                    if (exists) break;
+                }
+                if (!exists) {
+                    for (const auto& t : store_.extra_tags_) {
+                        if (core::to_lower_ascii(t) == low) { exists = true; break; }
+                    }
+                }
+                if (!exists) {
+                    store_.extra_tags_.push_back(name);
+                    ++store_.revision_;
+                    store_.save_library_locked();
+                    created = true;
+                }
+            }
             ok_json(resp, {{"ok", true}, {"created", created}, {"name", name}});
             return true;
         }
     }
 
     if (req.path.starts_with("/api/admin/tags/") && req.method == "DELETE") {
-        std::string name = req.path.substr(sizeof("/api/admin/tags/") - 1);
-        int removed = store_.delete_tag(name);
+        const auto name = core::normalize_tag(req.path.substr(sizeof("/api/admin/tags/") - 1));
+        int removed = 0;
+        if (!name.empty()) {
+            const auto low = core::to_lower_ascii(name);
+            std::unique_lock lk(store_.mutex());
+            if (store_.scan_running_) { err_json(resp, 409, "图库正在重新索引，请稍后重试"); return true; }
+            for (auto& im : store_.images_) {
+                const auto before = im.tags.size();
+                std::erase_if(im.tags, [&](const std::string& t) { return core::to_lower_ascii(t) == low; });
+                removed += static_cast<int>(before - im.tags.size());
+            }
+            const auto before_extra = store_.extra_tags_.size();
+            std::erase_if(store_.extra_tags_, [&](const std::string& t) { return core::to_lower_ascii(t) == low; });
+            removed += static_cast<int>(before_extra - store_.extra_tags_.size());
+            if (removed > 0) {
+                ++store_.revision_;
+                store_.save_library_locked();
+            }
+        }
         ok_json(resp, {{"ok", true}, {"removed", removed}});
         return true;
     }
@@ -1036,6 +1204,7 @@ bool Router::handle_admin_library_meta(const http::Request& req, http::Response&
             for (const auto& x : body["extraTags"]) if (x.is_string() && x.get<std::string>() == "visible") vis = true;
         }
         std::unique_lock lk(store_.mutex());
+        if (store_.scan_running_) { err_json(resp, 409, "图库正在重新索引，请稍后重试"); return true; }
         int changed = 0;
         for (auto& im : store_.images_) {
             if (im.visible != vis && (im.folder == folder || im.folder.starts_with(folder + "/"))) {
@@ -1125,6 +1294,7 @@ bool Router::handle_admin_library_meta(const http::Request& req, http::Response&
         } else if (req.method == "POST") {
             auto body = parse_json_body(req);
             std::unique_lock lk(store_.mutex());
+            if (store_.scan_running_) { err_json(resp, 409, "图库正在重新索引，请稍后重试"); return true; }
             if (body.contains("exclude") && body["exclude"].is_array()) {
                 store_.exclude_folders_.clear();
                 for (const auto& x : body["exclude"]) if (x.is_string()) store_.exclude_folders_.push_back(x.get<std::string>());
